@@ -102,6 +102,14 @@ pub trait ProxyPacketConn: Send + Sync {
     /// filtering on the source must skip the check for unspecified
     /// addresses or they would wedge bound conns.
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)>;
+
+    /// Optional owned receive capability, stable for this connection's lifetime.
+    /// Query it once per reader. `None` does not allocate or consume a datagram.
+    /// Drive only one receive path: do not use it concurrently with
+    /// `read_packet` or a polling reader.
+    fn owned_receiver(&self) -> Option<&dyn OwnedPacketReceiver> {
+        None
+    }
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize>;
     fn local_addr(&self) -> Result<SocketAddr>;
     fn close(&self) -> Result<()>;
@@ -161,6 +169,15 @@ pub trait PollPacketConn: ProxyPacketConn {
         buf: &[u8],
         addr: &SocketAddr,
     ) -> Poll<Result<usize>>;
+}
+
+/// Receives the same datagrams as [`ProxyPacketConn::read_packet`], moving
+/// the backing owner (and any budget charge) without copying into the
+/// caller's buffer.
+#[async_trait::async_trait]
+pub trait OwnedPacketReceiver: Send + Sync {
+    /// Receive one whole datagram and its source address.
+    async fn read_packet_owned(&self) -> Result<UdpPacket>;
 }
 
 pub struct UdpPacket {

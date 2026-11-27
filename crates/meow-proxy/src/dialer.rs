@@ -1843,7 +1843,26 @@ impl CountedHopPacketConn {
 }
 
 #[async_trait]
+impl meow_common::OwnedPacketReceiver for CountedHopPacketConn {
+    async fn read_packet_owned(&self) -> meow_common::Result<meow_common::UdpPacket> {
+        let packet = self
+            .conn
+            .owned_receiver()
+            .ok_or(MeowError::UdpNotSupported)?
+            .read_packet_owned()
+            .await?;
+        self.traffic.add_download(packet.data.len() as Int);
+        Ok(packet)
+    }
+}
+
+#[async_trait]
 impl ProxyPacketConn for CountedHopPacketConn {
+    fn owned_receiver(&self) -> Option<&dyn meow_common::OwnedPacketReceiver> {
+        self.conn.owned_receiver()?;
+        Some(self)
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
         let (n, from) = self.conn.read_packet(buf).await?;
         self.traffic.add_download(n as Int);
@@ -3415,7 +3434,27 @@ mod tests {
     }
 
     #[async_trait]
+    impl meow_common::OwnedPacketReceiver for PollableConn {
+        async fn read_packet_owned(&self) -> MeowResult<meow_common::UdpPacket> {
+            let data = self
+                .staged_reads
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| MeowError::Proxy("no staged datagram".into()))?;
+            Ok(meow_common::UdpPacket {
+                data: data.into(),
+                addr: self.remote,
+            })
+        }
+    }
+
+    #[async_trait]
     impl ProxyPacketConn for PollableConn {
+        fn owned_receiver(&self) -> Option<&dyn meow_common::OwnedPacketReceiver> {
+            Some(self)
+        }
+
         async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
             // The async lane must never serve a poll-capable socket —
             // if the bridge is honest this parks forever unread.
@@ -3821,6 +3860,30 @@ mod tests {
             Arc::clone(&traffic),
         ));
         assert!(conn.poll_packet_conn().is_none());
+    }
+
+    #[tokio::test]
+    async fn counted_hop_owned_receive_counts_only_successful_bytes() {
+        let remote = SocketAddr::from(([127, 0, 0, 1], 7777));
+        let inner = PollableConn::new(remote);
+        inner.stage(b"pong");
+        let traffic = Arc::new(ProxyTraffic::default());
+        let conn = super::CountedHopPacketConn::new(Box::new(inner), Arc::clone(&traffic));
+
+        let receiver = conn.owned_receiver().expect("owned receive capability");
+        let packet = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            receiver.read_packet_owned(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(packet.data, &b"pong"[..]);
+        assert_eq!(packet.addr, remote);
+        assert_eq!(traffic.download_bytes(), 4);
+
+        assert!(receiver.read_packet_owned().await.is_err());
+        assert_eq!(traffic.download_bytes(), 4);
     }
 
     /// Per-proxy totals for the hop-counting tests, keyed like the tunnel's.

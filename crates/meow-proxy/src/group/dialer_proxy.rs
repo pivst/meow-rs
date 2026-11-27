@@ -107,6 +107,10 @@ struct ArcPacketConn(Arc<dyn ProxyPacketConn>);
 
 #[async_trait]
 impl ProxyPacketConn for ArcPacketConn {
+    fn owned_receiver(&self) -> Option<&dyn meow_common::OwnedPacketReceiver> {
+        self.0.owned_receiver()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         self.0.read_packet(buf).await
     }
@@ -525,6 +529,53 @@ mod tests {
         fn close(&self) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn arc_packet_conn_forwards_owned_receive() {
+        struct OwnedConn;
+
+        #[async_trait]
+        impl meow_common::OwnedPacketReceiver for OwnedConn {
+            async fn read_packet_owned(&self) -> Result<meow_common::UdpPacket> {
+                Ok(meow_common::UdpPacket {
+                    data: b"reply".as_slice().into(),
+                    addr: SocketAddr::from(([127, 0, 0, 1], 9)),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl ProxyPacketConn for OwnedConn {
+            fn owned_receiver(&self) -> Option<&dyn meow_common::OwnedPacketReceiver> {
+                Some(self)
+            }
+
+            async fn read_packet(&self, _: &mut [u8]) -> Result<(usize, SocketAddr)> {
+                unreachable!("owned receive must not use the buffered reader")
+            }
+
+            async fn write_packet(&self, buf: &[u8], _: &SocketAddr) -> Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn local_addr(&self) -> Result<SocketAddr> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+            }
+
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let conn = ArcPacketConn(Arc::new(OwnedConn));
+        let receiver = conn.owned_receiver().expect("owned receive capability");
+        let packet = receiver.read_packet_owned().await.unwrap();
+        assert_eq!(packet.data, &b"reply"[..]);
+        assert_eq!(packet.addr, SocketAddr::from(([127, 0, 0, 1], 9)));
+        assert!(ArcPacketConn(Arc::new(SinkPacketConn))
+            .owned_receiver()
+            .is_none());
     }
 
     /// UDP front mock: records every `dial_udp` metadata and honours the

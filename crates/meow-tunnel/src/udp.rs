@@ -2,7 +2,9 @@ use crate::statistics::{ConnCounters, Statistics};
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
 use dashmap::DashMap;
 use meow_common::atomic::{AtomicU, Int};
-use meow_common::{with_dial_timeout, AdapterType, Metadata, ProxyAdapter, ProxyPacketConn};
+use meow_common::{
+    with_dial_timeout, AdapterType, MeowError, Metadata, ProxyAdapter, ProxyPacketConn,
+};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -93,7 +95,27 @@ struct CountedPacketConn {
 }
 
 #[async_trait::async_trait]
+impl meow_common::OwnedPacketReceiver for CountedPacketConn {
+    async fn read_packet_owned(&self) -> meow_common::Result<meow_common::UdpPacket> {
+        let packet = self
+            .conn
+            .owned_receiver()
+            .ok_or(MeowError::UdpNotSupported)?
+            .read_packet_owned()
+            .await?;
+        self.stats
+            .record_download(&self.counters, packet.data.len() as Int);
+        Ok(packet)
+    }
+}
+
+#[async_trait::async_trait]
 impl ProxyPacketConn for CountedPacketConn {
+    fn owned_receiver(&self) -> Option<&dyn meow_common::OwnedPacketReceiver> {
+        self.conn.owned_receiver()?;
+        Some(self)
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
         let (n, from) = self.conn.read_packet(buf).await?;
         self.stats.record_download(&self.counters, n as Int);
@@ -957,6 +979,100 @@ mod tests {
         fn close(&self) -> MeowResult<()> {
             Ok(())
         }
+    }
+
+    struct OwnedFixture {
+        owned: bool,
+        packet: parking_lot::Mutex<Option<meow_common::UdpPacket>>,
+    }
+
+    impl OwnedFixture {
+        fn take(&self) -> MeowResult<meow_common::UdpPacket> {
+            self.packet
+                .lock()
+                .take()
+                .ok_or_else(|| MeowError::Other("no packet".into()))
+        }
+    }
+
+    #[async_trait]
+    impl meow_common::OwnedPacketReceiver for OwnedFixture {
+        async fn read_packet_owned(&self) -> MeowResult<meow_common::UdpPacket> {
+            self.take()
+        }
+    }
+
+    #[async_trait]
+    impl ProxyPacketConn for OwnedFixture {
+        fn owned_receiver(&self) -> Option<&dyn meow_common::OwnedPacketReceiver> {
+            self.owned.then_some(self)
+        }
+
+        async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            assert!(!self.owned, "owned reads must not call the buffered reader");
+            let packet = self.take()?;
+            let n = packet.data.len();
+            buf[..n].copy_from_slice(&packet.data);
+            Ok((n, packet.addr))
+        }
+
+        async fn write_packet(&self, buf: &[u8], _: &SocketAddr) -> MeowResult<usize> {
+            Ok(buf.len())
+        }
+
+        fn local_addr(&self) -> MeowResult<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+        }
+
+        fn close(&self) -> MeowResult<()> {
+            Ok(())
+        }
+    }
+
+    fn counted_fixture(stats: &Arc<Statistics>, owned: bool) -> CountedPacketConn {
+        let packet = meow_common::UdpPacket {
+            data: b"reply".as_slice().into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], 9)),
+        };
+        CountedPacketConn {
+            conn: Box::new(OwnedFixture {
+                owned,
+                packet: parking_lot::Mutex::new(Some(packet)),
+            }),
+            stats: Arc::clone(stats),
+            counters: stats.begin_udp_flow("fixture", || None, &Metadata::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_receive_counts_successful_datagrams_once() {
+        let tunnel = mk_tunnel();
+        let stats = tunnel.statistics();
+        let conn = counted_fixture(stats, true);
+        let receiver = conn.owned_receiver().expect("owned receive capability");
+        let packet = receiver.read_packet_owned().await.unwrap();
+        assert_eq!(packet.data, &b"reply"[..]);
+        assert_eq!(packet.addr, SocketAddr::from(([127, 0, 0, 1], 9)));
+        assert_eq!(stats.snapshot(), (0, 5));
+        assert!(receiver.read_packet_owned().await.is_err());
+        assert_eq!(stats.snapshot(), (0, 5));
+    }
+
+    #[tokio::test]
+    async fn unsupported_owned_receive_query_leaves_datagram_for_buffered_read() {
+        let tunnel = mk_tunnel();
+        let stats = tunnel.statistics();
+        let conn = counted_fixture(stats, false);
+        assert!(conn.owned_receiver().is_none());
+        assert!(matches!(
+            meow_common::OwnedPacketReceiver::read_packet_owned(&conn).await,
+            Err(MeowError::UdpNotSupported)
+        ));
+        assert_eq!(stats.snapshot(), (0, 0));
+        let mut buf = [0; 5];
+        assert_eq!(conn.read_packet(&mut buf).await.unwrap().0, 5);
+        assert_eq!(&buf, b"reply");
+        assert_eq!(stats.snapshot(), (0, 5));
     }
 
     fn mk_session() -> Arc<UdpSession> {

@@ -8,6 +8,11 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- UDP packet connections can expose an owned-datagram receive capability.
+  Traffic counters account for successful owned receives.
+
 ## [0.30.0] - 2026-11-26
 
 ### Added
