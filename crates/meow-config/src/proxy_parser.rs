@@ -120,6 +120,17 @@ impl WrappedProxy {
 
 #[async_trait]
 impl ProxyAdapter for WrappedProxy {
+    fn bind_udp_relay(
+        &self,
+        relay_name: &str,
+        front: Arc<dyn Proxy>,
+    ) -> Option<Box<dyn ProxyAdapter>> {
+        let bound = self.adapter.bind_udp_relay(relay_name, front)?;
+        Some(Box::new(
+            Self::new(bound).with_node_dialer_opts(self.node_opts.clone()),
+        ))
+    }
+
     fn diagnostic_counters(&self) -> Option<std::collections::BTreeMap<String, u64>> {
         self.adapter.diagnostic_counters()
     }
@@ -286,6 +297,14 @@ impl ChainedProxy {
 
 #[async_trait]
 impl ProxyAdapter for ChainedProxy {
+    fn bind_udp_relay(
+        &self,
+        relay_name: &str,
+        front: Arc<dyn Proxy>,
+    ) -> Option<Box<dyn ProxyAdapter>> {
+        self.inner.bind_udp_relay(relay_name, front)
+    }
+
     fn diagnostic_counters(&self) -> Option<std::collections::BTreeMap<String, u64>> {
         self.inner.diagnostic_counters()
     }

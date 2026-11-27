@@ -18,7 +18,7 @@
 //!
 //! # UDP
 //!
-//! UDP does not chain yet. `ProxyAdapter` has no way to hand a hop a dialer
+//! For exits without an explicit UDP binding, `ProxyAdapter` cannot hand a hop a dialer
 //! at dial time (upstream's `ListenPacketWithDialer`), so the relay cannot
 //! run the exit's datagram protocol through the hops before it; only
 //! `dialer-proxy` injects a dialer, and it does so when the config is
@@ -28,7 +28,7 @@
 //! front. Although its `adapter_type()` delegates to the inner and reads
 //! `Direct` when the inner is transparent, it counts as a proxy hop for
 //! UDP routing anyway to prevent split-path bypass: `relay:
-//! [dialer-proxy, exit]` must fail closed rather than send the exit's
+//! [dialer-proxy, unbound exit]` must fail closed rather than send the exit's
 //! UDP past the front TCP traverses (issue #971). At any other
 //! position the wrapper is a `connect_over` no-op and stays ignored. The
 //! proxy hops that remain decide where UDP goes:
@@ -48,16 +48,28 @@
 //! own UDP relay, and Trojan, VLESS, Snell and mux sessions carry UDP
 //! inside the chained TCP stream.
 //!
+//! An exit can opt in with [`ProxyAdapter::bind_udp_relay`]. The adapter
+//! receives the preceding chain as a TCP front and owns separate UDP
+//! transport state for that relay. Nested relay hops are spliced into the
+//! chain, and front groups keep their live selection.
+//!
+//! A group exit chooses among configured, pre-bound members on each new
+//! UDP association. An established association keeps its original route.
+//! Members without a binding, including provider replacements introduced
+//! after construction, fail closed. Rebuilding the relay binds the new
+//! member set.
+//!
 //! upstream: adapter/outbound/relay.go
 
 use super::dialer_proxy::DialerProxyAdapter;
 use async_trait::async_trait;
 use meow_common::traffic::ProxyTraffic;
 use meow_common::{
-    AdapterType, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
-    ProxyPacketConn, Result,
+    AdapterType, GroupDisplay, MeowError, Metadata, Network, Proxy, ProxyAdapter, ProxyConn,
+    ProxyHealth, ProxyPacketConn, Result,
 };
 use smol_str::SmolStr;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
@@ -475,6 +487,108 @@ async fn relay_udp(
     exit.dial_udp(metadata).await
 }
 
+/// Expand only explicit relay structure. Resolving a dynamic group while
+/// building the chain would pin its current member.
+fn configured_hops(
+    proxies: &[Arc<dyn Proxy>],
+    depth: usize,
+    out: &mut Vec<Arc<dyn Proxy>>,
+) -> bool {
+    if depth > MAX_FLATTEN_DEPTH {
+        return false;
+    }
+    for proxy in proxies {
+        if let Some(relay) = proxy.as_any().and_then(|a| a.downcast_ref::<RelayGroup>()) {
+            if !configured_hops(&relay.proxies, depth + 1, out) {
+                return false;
+            }
+        } else {
+            out.push(Arc::clone(proxy));
+        }
+    }
+    true
+}
+
+fn bind_udp_exit(name: &str, proxies: &[Arc<dyn Proxy>]) -> Option<BoundUdpExit> {
+    let mut hops = Vec::new();
+    if !configured_hops(proxies, 0, &mut hops) {
+        return None;
+    }
+    let last = hops.iter().rposition(|hop| !is_transparent_hop(hop))?;
+    let (prefix, tail) = hops.split_at(last);
+    if !prefix
+        .iter()
+        .enumerate()
+        .any(|(index, hop)| !is_transparent_hop(hop) || (index == 0 && is_dialer_proxy(hop)))
+    {
+        return None;
+    }
+    let exit = Arc::clone(&tail[0]);
+    hops.truncate(last);
+    let front: Arc<dyn Proxy> = if hops.len() == 1 {
+        hops.pop()?
+    } else {
+        // This prefix only carries TCP. It owns no additional UDP binding.
+        Arc::new(RelayGroup {
+            name: SmolStr::from(name),
+            proxies: hops,
+            health: ProxyHealth::new(),
+            display: GroupDisplay::default(),
+            udp_exit: None,
+        })
+    };
+    let mut pending = vec![(Arc::clone(&exit), 0)];
+    let mut seen = HashSet::new();
+    let mut bindings = Vec::new();
+    while let Some((member, depth)) = pending.pop() {
+        if !seen.insert(Arc::as_ptr(&member).cast::<()>()) {
+            continue;
+        }
+        if depth > MAX_FLATTEN_DEPTH {
+            return None;
+        }
+        if let Some(children) = member.member_proxies() {
+            // A nested relay is a chain, not a set of alternative exits.
+            if member.adapter_type() != AdapterType::Relay {
+                pending.extend(children.into_iter().map(|child| (child, depth + 1)));
+            }
+        } else if let Some(adapter) = member.bind_udp_relay(name, Arc::clone(&front)) {
+            bindings.push((member, adapter));
+        }
+    }
+    (!bindings.is_empty()).then_some(BoundUdpExit { exit, bindings })
+}
+
+struct BoundUdpExit {
+    exit: Arc<dyn Proxy>,
+    // Retain configured member identity so a replacement with the same name
+    // cannot inherit a previous member's transport state.
+    bindings: Vec<(Arc<dyn Proxy>, Box<dyn ProxyAdapter>)>,
+}
+
+impl BoundUdpExit {
+    fn selected(&self, metadata: &Metadata, touch: bool) -> Option<&dyn ProxyAdapter> {
+        let mut member = Arc::clone(&self.exit);
+        let mut seen = [std::ptr::null(); MAX_FLATTEN_DEPTH + 1];
+        for index in 0..seen.len() {
+            let id = Arc::as_ptr(&member).cast::<()>();
+            if seen[..index].contains(&id) {
+                return None;
+            }
+            seen[index] = id;
+            match member.unwrap_proxy(metadata, touch) {
+                Some(next) if !Arc::ptr_eq(&member, &next) => member = next,
+                _ => {
+                    return self.bindings.iter().find_map(|(exit, adapter)| {
+                        Arc::ptr_eq(exit, &member).then_some(adapter.as_ref())
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
 // ─── RelayGroup ───────────────────────────────────────────────────────────────
 
 /// A relay proxy group: chains ≥2 proxies in sequence.
@@ -485,6 +599,7 @@ pub struct RelayGroup {
     proxies: Vec<Arc<dyn Proxy>>,
     health: ProxyHealth, // for API surface; relay has no self-health-check
     display: GroupDisplay,
+    udp_exit: Option<BoundUdpExit>,
 }
 
 impl RelayGroup {
@@ -500,6 +615,7 @@ impl RelayGroup {
         );
         Self {
             name: SmolStr::from(name),
+            udp_exit: bind_udp_exit(name, &proxies),
             proxies,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
@@ -517,6 +633,33 @@ impl RelayGroup {
 
 #[async_trait]
 impl ProxyAdapter for RelayGroup {
+    fn diagnostic_counters(&self) -> Option<BTreeMap<String, u64>> {
+        let peek = Metadata {
+            network: Network::Udp,
+            ..Default::default()
+        };
+        self.udp_exit
+            .as_ref()?
+            .selected(&peek, false)?
+            .diagnostic_counters()
+    }
+
+    fn reset_sessions(&self) {
+        if let Some(exit) = &self.udp_exit {
+            for (_, adapter) in &exit.bindings {
+                adapter.reset_sessions();
+            }
+        }
+    }
+
+    async fn shutdown(&self) {
+        if let Some(exit) = &self.udp_exit {
+            for (_, adapter) in &exit.bindings {
+                adapter.shutdown().await;
+            }
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -531,7 +674,8 @@ impl ProxyAdapter for RelayGroup {
     }
 
     /// Whether `dial_udp` would open an association: the exit hop's own
-    /// answer, `false` when two or more proxy hops remain after flattening,
+    /// answer from the selected bound context, or `false` when two or
+    /// more unbound proxy hops remain after flattening,
     /// and `true` for an all-DIRECT chain (see the module docs).
     ///
     /// The flattening here is a peek (`touch = false`), so it changes no
@@ -558,6 +702,11 @@ impl ProxyAdapter for RelayGroup {
         {
             return true;
         }
+        if let Some(exit) = &self.udp_exit {
+            return exit
+                .selected(&peek, false)
+                .is_some_and(ProxyAdapter::support_udp);
+        }
         flatten_hops(&self.proxies, &peek, false)
             .is_ok_and(|hops| udp_exit(&hops).is_some_and(|exit| exit.support_udp()))
     }
@@ -571,6 +720,13 @@ impl ProxyAdapter for RelayGroup {
     ///
     /// upstream: relay.go — `ListenPacketContext`.
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        if let Some(exit) = &self.udp_exit {
+            let adapter = exit
+                .selected(metadata, true)
+                .filter(|adapter| adapter.support_udp())
+                .ok_or(MeowError::UdpNotSupported)?;
+            return adapter.dial_udp(metadata).await;
+        }
         relay_udp(&self.proxies, metadata).await
     }
 
@@ -683,6 +839,12 @@ impl Proxy for RelayGroup {
     /// *bare* proxy hops keeps `false` — generic multi-hop is the
     /// relay's own limitation, not a declared pin a slide would bypass.
     fn is_dialer_proxy_non_transparent(&self) -> bool {
+        // A bound relay pins the flow to its configured front and exit.
+        // If the selected exit cannot bind, do not slide to a later rule.
+        if self.udp_exit.is_some() {
+            return true;
+        }
+
         let peek = Metadata {
             network: meow_common::Network::Udp,
             ..Default::default()
@@ -725,6 +887,16 @@ mod tests {
     // ── MockProxy ──────────────────────────────────────────────────────────
 
     /// A transparent mock hop.
+    enum RelayBinding {
+        Unsupported,
+        Bindable(Arc<parking_lot::Mutex<Vec<&'static str>>>),
+        Bound {
+            front: Arc<dyn Proxy>,
+            events: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        },
+    }
+
+    /// Test outbound for exercising relay hops.
     ///
     /// - `dial_tcp` opens a `NopConn` and records nothing (hop 0 never visits).
     /// - `connect_over` appends `self.marker` to `visits` and returns the
@@ -738,6 +910,7 @@ mod tests {
         addr_str: String,
         health: ProxyHealth,
         udp: bool,
+        binding: RelayBinding,
         /// Each `connect_over` call appends `self.marker` here.
         visits: Arc<parking_lot::Mutex<Vec<u8>>>,
         marker: u8,
@@ -774,6 +947,7 @@ mod tests {
                 addr_str: format!("{server}:{port}"),
                 health: ProxyHealth::new(),
                 udp: false,
+                binding: RelayBinding::Unsupported,
                 visits: Arc::new(parking_lot::Mutex::new(Vec::new())),
                 marker,
                 last_dial_host: Arc::new(parking_lot::Mutex::new(None)),
@@ -915,6 +1089,51 @@ mod tests {
 
     #[async_trait]
     impl ProxyAdapter for MockProxy {
+        fn bind_udp_relay(
+            &self,
+            name: &str,
+            front: Arc<dyn Proxy>,
+        ) -> Option<Box<dyn ProxyAdapter>> {
+            let RelayBinding::Bindable(events) = &self.binding else {
+                return None;
+            };
+            Some(Box::new(Self {
+                proxy_name: name.into(),
+                adapter_type: self.adapter_type,
+                addr_str: self.addr_str.clone(),
+                health: ProxyHealth::new(),
+                udp: self.udp,
+                binding: RelayBinding::Bound {
+                    front,
+                    events: Arc::clone(events),
+                },
+                visits: Arc::clone(&self.visits),
+                marker: self.marker,
+                last_dial_host: Arc::clone(&self.last_dial_host),
+                fail_with: Arc::clone(&self.fail_with),
+                dial_fail_with: Arc::clone(&self.dial_fail_with),
+                udp_dials: Arc::clone(&self.udp_dials),
+                rematch: self.rematch.clone(),
+            }))
+        }
+
+        fn reset_sessions(&self) {
+            if let RelayBinding::Bound { events, .. } = &self.binding {
+                events.lock().push("reset");
+            }
+        }
+
+        async fn shutdown(&self) {
+            if let RelayBinding::Bound { events, .. } = &self.binding {
+                events.lock().push("shutdown");
+            }
+        }
+
+        fn diagnostic_counters(&self) -> Option<BTreeMap<String, u64>> {
+            matches!(self.binding, RelayBinding::Bound { .. })
+                .then(|| BTreeMap::from([("exit".into(), u64::from(self.marker))]))
+        }
+
         fn name(&self) -> &str {
             &self.proxy_name
         }
@@ -937,6 +1156,14 @@ mod tests {
         }
 
         async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+            if let RelayBinding::Bound { front, .. } = &self.binding {
+                let server = Metadata {
+                    host: "exit-server.example".into(),
+                    dst_port: 443,
+                    ..Default::default()
+                };
+                front.dial_tcp(&server).await?;
+            }
             self.udp_dials.lock().push(recorded_host(metadata));
             if self.udp {
                 Ok(Box::new(NopPacketConn))
@@ -2621,5 +2848,124 @@ mod tests {
             Some("early-rematch")
         );
         assert!(warns.is_empty(), "a terminated walk is silent: {warns}");
+    }
+    #[tokio::test]
+    async fn bound_udp_exits_follow_selection_and_join_every_context() {
+        fn exit(
+            name: &str,
+            marker: u8,
+            events: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        ) -> Arc<MockProxy> {
+            let mock = Arc::try_unwrap(MockProxy::new_udp(name, "127.0.0.1", 1234, marker))
+                .ok()
+                .unwrap();
+            Arc::new(MockProxy {
+                binding: RelayBinding::Bindable(events),
+                ..mock
+            })
+        }
+
+        let events_a = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let events_b = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let a = exit("a", 1, Arc::clone(&events_a));
+        let b = exit("b", 2, Arc::clone(&events_b));
+        let unsupported = MockProxy::new_udp("unsupported", "127.0.0.1", 1235, 3);
+        let select = Arc::new(SelectorGroup::new(
+            "choose-exit",
+            vec![
+                Arc::clone(&a) as _,
+                Arc::clone(&b) as _,
+                Arc::clone(&unsupported) as _,
+            ],
+        ));
+
+        let first = MockProxy::new("first", "127.0.0.1", 1080, 4);
+        let second = MockProxy::new("second", "127.0.0.1", 1081, 5);
+        let front = Arc::new(SelectorGroup::new(
+            "choose-front",
+            vec![Arc::clone(&first) as _, Arc::clone(&second) as _],
+        ));
+        let relay = RelayGroup::new(
+            "relay",
+            vec![
+                Arc::clone(&front) as _,
+                Arc::clone(&select) as _,
+                MockProxy::direct(),
+            ],
+        );
+        assert!(a.udp_dials.lock().is_empty());
+        assert!(first.last_dial_host.lock().is_none());
+
+        let meta = udp_target();
+        select.selection().unwrap().set("a").await.unwrap();
+        front.selection().unwrap().set("first").await.unwrap();
+        assert!(relay.support_udp());
+        assert_eq!(relay.diagnostic_counters().unwrap()["exit"], 1);
+        let old = relay.dial_udp(&meta).await.unwrap();
+        assert_eq!(
+            first.last_dial_host.lock().as_deref(),
+            Some("exit-server.example")
+        );
+        assert!(second.last_dial_host.lock().is_none());
+
+        select.selection().unwrap().set("b").await.unwrap();
+        front.selection().unwrap().set("second").await.unwrap();
+        assert_eq!(relay.diagnostic_counters().unwrap()["exit"], 2);
+        let next = relay.dial_udp(&meta).await.unwrap();
+        assert_eq!(a.udp_dials.lock().len(), 1);
+        assert_eq!(b.udp_dials.lock().len(), 1);
+        assert_eq!(
+            second.last_dial_host.lock().as_deref(),
+            Some("exit-server.example")
+        );
+        assert!(old
+            .write_packet(b"old", &"127.0.0.1:1".parse().unwrap())
+            .await
+            .is_ok());
+
+        select
+            .selection()
+            .unwrap()
+            .set("unsupported")
+            .await
+            .unwrap();
+        assert!(!relay.support_udp());
+        assert!(relay.diagnostic_counters().is_none());
+        assert!(relay.is_dialer_proxy_non_transparent());
+        assert!(matches!(
+            relay.dial_udp(&meta).await,
+            Err(MeowError::UdpNotSupported)
+        ));
+        assert!(unsupported.udp_dials.lock().is_empty());
+
+        relay.reset_sessions();
+        relay.shutdown().await;
+        assert_eq!(*events_a.lock(), ["reset", "shutdown"]);
+        assert_eq!(*events_b.lock(), ["reset", "shutdown"]);
+        old.close().unwrap();
+        next.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unbound_exits_keep_single_hop_udp_and_refuse_multiple_hops() {
+        let exit = MockProxy::new_udp("exit", "127.0.0.1", 1234, 1);
+        let single = RelayGroup::new("single", vec![MockProxy::direct(), Arc::clone(&exit) as _]);
+        let multi = RelayGroup::new(
+            "multi",
+            vec![
+                MockProxy::new("front", "127.0.0.1", 1080, 2),
+                Arc::clone(&exit) as _,
+            ],
+        );
+        assert!(single.udp_exit.is_none());
+        assert!(multi.udp_exit.is_none());
+        assert!(single.support_udp());
+        single.dial_udp(&udp_target()).await.unwrap();
+        assert!(!multi.support_udp());
+        assert!(matches!(
+            multi.dial_udp(&udp_target()).await,
+            Err(MeowError::UdpNotSupported)
+        ));
+        assert_eq!(exit.udp_dials.lock().len(), 1);
     }
 }

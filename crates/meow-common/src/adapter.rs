@@ -181,6 +181,20 @@ pub trait ProxyAdapter: Send + Sync {
     fn support_udp(&self) -> bool;
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>>;
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>>;
+    /// Create a UDP adapter whose server transport goes through `front`.
+    ///
+    /// Binding must not start I/O. The relay owns the returned adapter,
+    /// resets its sessions, and awaits its shutdown. Keep its cached
+    /// transport separate from the original adapter's, even for the same
+    /// server. Return `None` if the protocol cannot carry UDP this way.
+    fn bind_udp_relay(
+        &self,
+        _relay_name: &str,
+        _front: Arc<dyn Proxy>,
+    ) -> Option<Box<dyn ProxyAdapter>> {
+        None
+    }
+
     /// Run this adapter's complete post-connect pipeline over `stream`.
     ///
     /// Used by relay groups (M1.C-2) to chain proxy hops without dialling a

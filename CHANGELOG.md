@@ -12,6 +12,7 @@ the canonical, in-repo source a release is cut from.
 
 - Outbound adapters can join background work during graceful shutdown and
   publish optional non-secret diagnostics in proxy responses.
+- An opted-in relay exit can carry UDP through the relay's preceding TCP hops.
 
 ## [0.30.0] - 2026-11-26
 
