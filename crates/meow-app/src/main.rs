@@ -2521,6 +2521,11 @@ async fn run(
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
     ntp_supervisor.shutdown().await;
+    let provider_members: Vec<_> = proxy_providers
+        .iter()
+        .flat_map(|entry| entry.value().proxies())
+        .collect();
+    tunnel.shutdown_outbounds(provider_members).await;
     meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested(by));
     meow_common::traffic_ledger::uninstall();
     drop(controller_file);

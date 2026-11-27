@@ -8,6 +8,11 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- Outbound adapters can join background work during graceful shutdown and
+  publish optional non-secret diagnostics in proxy responses.
+
 ## [0.30.0] - 2026-11-26
 
 ### Added
