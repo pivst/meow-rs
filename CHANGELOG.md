@@ -10,6 +10,10 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- `--pin-routing-mark` (Linux) keeps the configured `routing-mark` fixed
+  until exit, as meow's managed tproxy rules already do, for deployments whose
+  own firewall rules exempt that mark. A reload that would change it is
+  refused until restart.
 - `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
   without an explicit `?proxy=`/`#PROXY` tag dials through the tunnel's rule
   engine, with the rules matched against the upstream DNS server itself

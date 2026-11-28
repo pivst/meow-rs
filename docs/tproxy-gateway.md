@@ -745,3 +745,11 @@ mark loop.
   the `rdr` exempts them so the listener's own replies — which target the
   client's ephemeral port and re-traverse `lo0` — aren't redirected back into
   the listener (issue #354). Setup guide: [tproxy-macos.md](tproxy-macos.md).
+
+### Pin a mark used by external rules
+
+On Linux, start meow with `--pin-routing-mark` when externally managed
+firewall rules exempt its configured `routing-mark`. The pin lasts until exit.
+Controller reloads and patches may keep the current mark. A change requires a
+restart coordinated with the external rules. The flag also fixes an unset
+mark at zero. It works independently of the listener type.
