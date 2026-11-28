@@ -10,6 +10,10 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- `Resolver::set_response_ttl_cap` bounds the TTL of forwarded and cached
+  answers that the DNS server writes for one resolver, for an embedder that
+  scopes a resolver to a network which may change soon. Hosts and other local
+  answers keep their TTL, and resolvers without a cap behave as before.
 - `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
   without an explicit `?proxy=`/`#PROXY` tag dials through the tunnel's rule
   engine, with the rules matched against the upstream DNS server itself

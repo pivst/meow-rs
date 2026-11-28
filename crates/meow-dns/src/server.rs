@@ -403,7 +403,8 @@ impl DnsServer {
                 }
                 // Sub-second remainders round up to 1 — a 0-TTL answer means
                 // "never cache", which is stricter than the entry deserves.
-                let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
+                let ttl_secs =
+                    resolver.response_ttl(ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32);
                 Self::build_response(id, data, flags, question_len, qtype, addr, ttl_secs)
             }
             AddressLookupResult::NoData => Self::build_noerror_empty(id, data, flags, question_len),
@@ -571,7 +572,9 @@ impl DnsServer {
                     crate::resolver::LocalLookup::Decided(lookup) => {
                         LocalAnswer::Answer(match lookup {
                             AddressLookupResult::Answer(addr, ttl) => {
-                                let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
+                                let ttl_secs = resolver.response_ttl(
+                                    ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32,
+                                );
                                 LocalResponse {
                                     response: Self::build_response(
                                         id,
@@ -748,6 +751,18 @@ impl DnsServer {
         // dropped; extended-rcode high bits still reach the client —
         // `to_vec` writes `response_code.high()` into this OPT.
         resp.edns = req.edns.as_ref().map(Self::response_edns);
+
+        // Apply to decoded records, never to OPT's extended flags or wire offsets.
+        // SOA's negative-cache lifetime is bounded by its RR TTL (RFC 2308).
+        // Static response-rule answers returned before this forwarding arm.
+        for record in resp
+            .answers
+            .iter_mut()
+            .chain(resp.authorities.iter_mut())
+            .chain(resp.additionals.iter_mut())
+        {
+            record.ttl = resolver.response_ttl(record.ttl);
+        }
 
         // Without a response OPT the extended rcode's high bits cannot be
         // expressed and the surviving low nibble lies — BADVERS(16)
@@ -5205,6 +5220,127 @@ mod tests {
         edns_query.set_edns(edns);
         let fitted = fit_udp_response(&edns_query, &response);
         assert_eq!(fitted, response);
+    }
+
+    #[tokio::test]
+    async fn network_response_ttl_cap_covers_udp_tcp_and_all_record_sections() {
+        use hickory_proto::rr::rdata::{A, MX, SOA};
+        use hickory_proto::rr::{Name, RData};
+        for tcp in [false, true] {
+            for cap in [None, Some(30), Some(0)] {
+                let resolver = resolver_with_upstream_message(|response| {
+                    let name = Name::from_ascii("example.com.").unwrap();
+                    response.add_answer(Record::from_rdata(
+                        name.clone(),
+                        300,
+                        RData::MX(MX::new(10, name.clone())),
+                    ));
+                    response.add_authority(Record::from_rdata(
+                        name.clone(),
+                        120,
+                        RData::SOA(SOA::new(
+                            name.clone(),
+                            name.clone(),
+                            1,
+                            7200,
+                            3600,
+                            1209600,
+                            120,
+                        )),
+                    ));
+                    response.add_additional(Record::from_rdata(
+                        name,
+                        5,
+                        RData::A(A::new(192, 0, 2, 1)),
+                    ));
+                })
+                .await;
+                resolver.set_response_ttl_cap(cap).unwrap();
+                let bound = DnsServer::new(Arc::new(resolver), "127.0.0.1:0".parse().unwrap())
+                    .bind()
+                    .await
+                    .unwrap();
+                let addr = bound.local_addr().unwrap();
+                let task = tokio::spawn(bound.run());
+                let query = sample_edns_query(77, RecordType::MX, true);
+                let response = if tcp {
+                    let mut stream = TcpStream::connect(addr).await.unwrap();
+                    tcp_frame(&mut stream, &query).await;
+                    tcp_reply(&mut stream).await
+                } else {
+                    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    socket.send_to(&query, addr).await.unwrap();
+                    let mut bytes = [0; 2048];
+                    let (n, _) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        socket.recv_from(&mut bytes),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    Message::from_vec(&bytes[..n]).unwrap()
+                };
+                assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+                assert_eq!(response.metadata.id, 77);
+                assert_eq!(response.answers.len(), 1);
+                assert_eq!(response.authorities.len(), 1);
+                assert_eq!(response.additionals.len(), 1);
+                assert_eq!(response.answers[0].ttl, cap.map_or(300, |v| v.min(300)));
+                assert_eq!(response.authorities[0].ttl, cap.map_or(120, |v| v.min(120)));
+                assert_eq!(response.additionals[0].ttl, cap.map_or(5, |v| v.min(5)));
+                assert!(response.edns.is_some(), "OPT must remain intact");
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn network_response_ttl_cap_applies_to_cached_addresses_on_both_paths() {
+        let resolver = empty_resolver();
+        resolver.set_response_ttl_cap(Some(30)).unwrap();
+        assert!(resolver.set_response_ttl_cap(Some(300)).is_err());
+        resolver.preload_cache(
+            "example.com",
+            &["192.0.2.8".parse().unwrap()],
+            std::time::Duration::from_secs(300),
+        );
+        let query = sample_query(9, 1);
+        let local = match DnsServer::try_answer_local(&query, &resolver) {
+            LocalAnswer::Answer(answer) => answer.response,
+            _ => panic!("cache must answer without upstream"),
+        };
+        let async_response = DnsServer::handle_query(&query, &resolver).await.unwrap();
+        for bytes in [local, async_response] {
+            let response = Message::from_vec(&bytes).unwrap();
+            assert_eq!(response.answers.len(), 1);
+            assert_eq!(response.answers[0].ttl, 30);
+        }
+    }
+    #[tokio::test]
+    async fn network_response_ttl_cap_preserves_local_hosts_policy() {
+        let mut hosts = meow_trie::DomainTrie::new();
+        hosts.insert(
+            "example.com",
+            crate::resolver::HostEntry::Addresses(vec!["192.0.2.9".parse().unwrap()]),
+        );
+        let resolver = crate::resolver::Resolver::new(
+            Vec::new(),
+            Vec::new(),
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        );
+        resolver.set_response_ttl_cap(Some(30)).unwrap();
+        let query = sample_query(9, 1);
+        let local = answered(DnsServer::try_answer_local(&query, &resolver));
+        let async_response = DnsServer::handle_query(&query, &resolver).await.unwrap();
+        for bytes in [local, async_response] {
+            let response = Message::from_vec(&bytes).unwrap();
+            assert_eq!(response.answers.len(), 1);
+            assert_eq!(response.answers[0].ttl, DEFAULT_ANSWER_TTL_SECS);
+        }
     }
 }
 

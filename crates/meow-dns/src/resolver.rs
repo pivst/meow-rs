@@ -15,7 +15,7 @@ use smol_str::SmolStr;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing::debug;
 
@@ -326,6 +326,7 @@ pub struct Resolver {
     inflight: [InflightMap; 3],
     policy: Option<NameserverPolicy>,
     response_rules: Vec<ResponseRule>,
+    response_ttl_cap: OnceLock<Option<u32>>,
     fallback_filter: Option<FallbackFilter>,
     /// IPv4 fake-IP pool (None when fake-ip mode is disabled or only v6 is configured).
     fakeip_v4: Option<Arc<Pool>>,
@@ -347,6 +348,23 @@ pub struct Resolver {
 }
 
 impl Resolver {
+    /// Bound forwarded and cached answer TTLs for a network-scoped resolver.
+    /// Local/static policy TTLs and the underlying cache lifetime are unchanged.
+    /// Configure before publishing the resolver; ordinary resolvers have no cap.
+    pub fn set_response_ttl_cap(&self, cap: Option<u32>) -> Result<(), &'static str> {
+        self.response_ttl_cap
+            .set(cap)
+            .map_err(|_| "response TTL cap already configured")
+    }
+
+    pub(crate) fn response_ttl(&self, ttl: u32) -> u32 {
+        self.response_ttl_cap
+            .get()
+            .copied()
+            .flatten()
+            .map_or(ttl, |cap| ttl.min(cap))
+    }
+
     /// Install wire-response rules after configuring the fake-IP pools.
     pub fn set_response_rules(&mut self, rules: Vec<ResponseRule>) -> Result<(), &'static str> {
         if rules
@@ -878,6 +896,7 @@ impl Resolver {
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy: None,
             response_rules: Vec::new(),
+            response_ttl_cap: OnceLock::new(),
             fallback_filter: None,
             fakeip_v4: None,
             fakeip_v6: None,
@@ -1173,6 +1192,7 @@ impl Resolver {
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy,
             response_rules: Vec::new(),
+            response_ttl_cap: OnceLock::new(),
             fallback_filter,
             fakeip_v4: None,
             fakeip_v6: None,
