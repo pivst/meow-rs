@@ -70,6 +70,18 @@ pub(crate) fn apply(
     }
 }
 
+/// Disable Nagle on an accepted inbound `stream`, as Go's `net` package
+/// does for every TCP connection. Without it the kernel holds a small
+/// relay write while an earlier segment is unacknowledged, and a client
+/// that delays its ACK (40 ms minimum on Linux) stalls each later small
+/// write, for example the TLS records that follow a handshake.
+/// Best-effort like keepalive: a failure logs at debug.
+pub(crate) fn nodelay(stream: &tokio::net::TcpStream, listener: &str) {
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::debug!("listener '{listener}': inbound TCP_NODELAY setsockopt failed: {e}");
+    }
+}
+
 /// Non-unix/windows stub (mirrors the anytls gate): exotic targets degrade
 /// silently to no keepalive — the relay idle timeout still bounds the
 /// connection.
@@ -127,6 +139,25 @@ mod tests {
                 meow_common::tcp_opts::DEFAULT_TCP_KEEPALIVE_PROBES
             );
         }
+    }
+
+    #[tokio::test]
+    async fn nodelay_disables_nagle_on_accepted_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        assert!(
+            !accepted.nodelay().unwrap(),
+            "accepted sockets start with Nagle on"
+        );
+
+        nodelay(&accepted, "test");
+
+        assert!(
+            accepted.nodelay().unwrap(),
+            "accepted socket must report TCP_NODELAY"
+        );
     }
 
     #[cfg(any(unix, windows))]

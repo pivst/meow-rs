@@ -40,6 +40,13 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Accepted inbound TCP connections on the mixed (HTTP/SOCKS), tproxy,
+  Shadowsocks, VLESS and AnyTLS listeners now set `TCP_NODELAY`, as Go's
+  `net` package does for every connection. With Nagle left on, a small
+  relay write waited for the client's delayed ACK (40 ms minimum on
+  Linux) whenever an earlier segment was unacknowledged. A request that
+  followed a TLS handshake through a local SOCKS or HTTP proxy took about
+  40 ms longer than through mihomo.
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to

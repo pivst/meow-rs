@@ -329,6 +329,7 @@ impl ShadowsocksListener {
             let name: Arc<str> = self.name.as_str().into();
             let inner = map;
             move |t: TcpStream| {
+                crate::keepalive::nodelay(&t, &name);
                 crate::keepalive::apply(&t, ka, &name);
                 inner(t)
             }

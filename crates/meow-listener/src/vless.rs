@@ -529,6 +529,7 @@ impl VlessListener {
                         SecurityRuntime::StandardTls(_) => None,
                     };
 
+                    crate::keepalive::nodelay(&stream, &self.name);
                     crate::keepalive::apply(&stream, self.tcp_keepalive, &self.name);
                     // d_hs starts at admission, not at the first poll of the
                     // spawned task: executor queueing time is part of the

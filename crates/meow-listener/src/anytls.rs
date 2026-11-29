@@ -250,6 +250,7 @@ impl AnytlsListener {
                 None
             };
 
+            crate::keepalive::nodelay(&stream, &self.name);
             crate::keepalive::apply(&stream, self.tcp_keepalive, &self.name);
 
             let listener = Arc::clone(self);

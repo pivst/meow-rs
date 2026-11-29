@@ -467,6 +467,7 @@ impl TProxyListener {
                 // itself rather than the spawned task (matching mixed and
                 // shadowsocks) — so a dead peer is reaped even if the conn
                 // stalls before its task is ever polled.
+                crate::keepalive::nodelay(&stream, &name);
                 crate::keepalive::apply(&stream, tcp_keepalive, &name);
                 async move {
                     if let Err(e) = handle_tproxy_conn(
