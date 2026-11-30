@@ -511,7 +511,9 @@ impl<'buf> HalfCopy<'buf> {
 /// async fn so they live in the future's state machine — zero per-relay heap
 /// allocation (ADR-0011 T6 / ADR-0008 HP-1 goal).
 ///
-/// Returns `(bytes_a_to_b, bytes_b_to_a)`.
+/// Returns `(bytes_a_to_b, bytes_b_to_a)` when both directions finish.
+/// Returns `Err(TimedOut)` if the surviving direction stalls for
+/// [`RELAY_HALF_CLOSE_LINGER`].
 pub async fn copy_bidirectional_buf<A, B>(
     a: &mut A,
     b: &mut B,
@@ -862,7 +864,10 @@ where
                     .reset(tokio::time::Instant::now() + RELAY_HALF_CLOSE_LINGER);
             }
             if linger.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Ok((a_to_b.amt, b_to_a.amt)));
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay half-close linger expired",
+                )));
             }
         }
 
@@ -1146,42 +1151,50 @@ mod tests {
         assert_eq!(down, TOTAL as u64);
     }
 
-    // Regression: a peer that half-closes (sends EOF on its write side) and
-    // then holds its read side open forever must not pin the relay. Before the
-    // half-close linger, `copy_bidirectional_buf` waited for *both* directions
-    // to EOF, so this hung indefinitely — surfacing in production as leaked
-    // CLOSE-WAIT (inbound) / FIN-WAIT-2 (outbound) sockets.
+    // An idle surviving direction can still own a partially written response.
+    // Expiry releases it, but must not report the truncated relay as complete.
     #[tokio::test(start_paused = true)]
-    async fn half_closed_peer_does_not_pin_relay() {
-        use tokio::io::AsyncWriteExt;
+    async fn half_close_linger_reports_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // `a` is the relay's view of the "client": the client sends a byte then
-        // closes its write side, so a→b sees EOF. `b` is the relay's view of the
-        // "upstream", whose far end (`_upstream_held_open`) never sends and never
-        // closes, so b→a would otherwise block forever. The underscore-prefixed
-        // binding is kept (not dropped) for the whole test so `b` never sees EOF.
         let (mut client, mut a) = duplex(64);
-        let (mut b, _upstream_held_open) = duplex(64);
-
+        let (mut b, mut upstream) = duplex(256);
         client.write_all(b"x").await.unwrap();
         client.shutdown().await.unwrap();
 
-        let mut buf1 = [0u8; RELAY_BUF_SIZE];
-        let mut buf2 = [0u8; RELAY_BUF_SIZE];
-
-        // With paused time the linger only elapses via the runtime's auto-advance
-        // once the future is genuinely stalled, so completion proves the timer —
-        // not real wall-clock — drove teardown.
-        let (up, down) = tokio::time::timeout(
-            RELAY_HALF_CLOSE_LINGER * 4,
-            copy_bidirectional_buf(&mut a, &mut b, &mut buf1, &mut buf2),
-        )
+        let origin = async {
+            let mut request = Vec::new();
+            upstream.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"x");
+            upstream.write_all(&[b'y'; 128]).await.unwrap();
+        };
+        let mut buf1 = [0; RELAY_BUF_SIZE];
+        let mut buf2 = [0; RELAY_BUF_SIZE];
+        let mut uploaded = 0;
+        let mut downloaded = 0;
+        let (result, ()) = tokio::time::timeout(RELAY_HALF_CLOSE_LINGER * 4, async {
+            tokio::join!(
+                copy_bidirectional_buf_tracked(
+                    &mut a,
+                    &mut b,
+                    &mut buf1,
+                    &mut buf2,
+                    |n| uploaded += n,
+                    |n| downloaded += n,
+                ),
+                origin,
+            )
+        })
         .await
-        .expect("relay must tear down within the linger window, not hang")
-        .expect("relay returns Ok after the linger reaps the stuck direction");
+        .expect("the linger must still release the relay");
 
-        assert_eq!(up, 1, "the client's byte was relayed before teardown");
-        assert_eq!(down, 0, "upstream never sent anything");
+        assert_eq!((uploaded, downloaded), (1, 64));
+        let mut committed = [0; 64];
+        client.read_exact(&mut committed).await.unwrap();
+        assert_eq!(committed, [b'y'; 64]);
+        let error = result.expect_err("a truncated half-closed relay must report a timeout");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "relay half-close linger expired");
     }
 
     // Regression: a legitimate half-closed connection that keeps actively

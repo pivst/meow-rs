@@ -8,6 +8,11 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- Report a TCP relay half-close linger expiry as an I/O timeout so
+  an incomplete relay is distinguishable from a clean close.
+
 ## [0.30.0] - 2026-11-26
 
 ### Added
