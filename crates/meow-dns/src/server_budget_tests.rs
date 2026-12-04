@@ -181,3 +181,53 @@ async fn tcp_waiting_for_work_permit_uses_original_exchange_deadline() {
     drop(held);
     assert_eq!(budget.available_permits(), 1);
 }
+
+#[tokio::test]
+async fn tcp_stream_queries_share_budget_and_cancel_releases_only_owned_work() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let budget = Arc::new(tokio::sync::Semaphore::new(1));
+    let slot = new_resolver_slot(resolver(upstream.local_addr().unwrap()));
+    let (mut first, server) = tokio::io::duplex(4096);
+    let one = tokio::spawn(serve_tcp_stream(
+        server,
+        Arc::clone(&slot),
+        Arc::clone(&budget),
+    ));
+    send(&mut first, "first.test").await;
+    tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut [0; 512]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(budget.available_permits(), 0);
+    let (mut second, server) = tokio::io::duplex(4096);
+    let two = tokio::spawn(serve_tcp_stream(
+        server,
+        Arc::clone(&slot),
+        Arc::clone(&budget),
+    ));
+    send(&mut second, "second.test").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), upstream.recv_from(&mut [0; 512]))
+            .await
+            .is_err()
+    );
+    let (mut local, server) = tokio::io::duplex(4096);
+    let cached = tokio::spawn(serve_tcp_stream(server, slot, Arc::clone(&budget)));
+    send(&mut local, "local.test").await;
+    let answer = response(&mut local).await;
+    assert_eq!(&answer[answer.len() - 4..], &[10, 0, 0, 7]);
+    one.abort();
+    assert!(one.await.unwrap_err().is_cancelled());
+    let mut packet = [0; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut packet))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(packet[..n].windows(6).any(|part| part == b"second"));
+    assert_eq!(budget.available_permits(), 0);
+    two.abort();
+    assert!(two.await.unwrap_err().is_cancelled());
+    assert_eq!(budget.available_permits(), 1);
+    cached.abort();
+    assert!(cached.await.unwrap_err().is_cancelled());
+}

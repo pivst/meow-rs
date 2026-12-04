@@ -161,6 +161,15 @@ mod tests {
 
     #[test]
     fn cancelled_upstream_answer_keeps_blocking_hook_charged() {
+        cancelled_answer_keeps_blocking_hook_charged(false);
+    }
+
+    #[test]
+    fn cancelled_tcp_stream_answer_keeps_blocking_hook_charged() {
+        cancelled_answer_keeps_blocking_hook_charged(true);
+    }
+
+    fn cancelled_answer_keeps_blocking_hook_charged(tun: bool) {
         let (_lock, _guard) = locked();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -235,10 +244,34 @@ mod tests {
                 crate::server::LocalAnswer::Upstream
             ));
             let budget = Arc::new(tokio::sync::Semaphore::new(1));
-            let charge = Arc::new(Arc::clone(&budget).acquire_owned().await.unwrap());
+            let (mut client, server) = tokio::io::duplex(4096);
+            let task_budget = Arc::clone(&budget);
+            let request = wire.clone();
             let task = tokio::spawn(async move {
-                crate::server::DnsServer::handle_query_charged(&wire, &resolver, Some(charge)).await
+                if tun {
+                    crate::server::serve_tcp_stream(
+                        server,
+                        crate::new_resolver_slot(Arc::new(resolver)),
+                        task_budget,
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    let charge = Arc::new(task_budget.acquire_owned().await.unwrap());
+                    crate::server::DnsServer::handle_query_charged(
+                        &request,
+                        &resolver,
+                        Some(charge),
+                    )
+                    .await
+                    .unwrap();
+                }
             });
+            if tun {
+                use tokio::io::AsyncWriteExt;
+                client.write_u16(wire.len() as u16).await.unwrap();
+                client.write_all(&wire).await.unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(2), started_rx)
                 .await
                 .unwrap()
