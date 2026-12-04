@@ -28,6 +28,7 @@ const test = base.extend({
       const body = request.postDataJSON();
       const endpoint = url.pathname;
       state.requests.push({ endpoint, method, body, headers: request.headers() });
+      if (state.handle && await state.handle(route, { endpoint, method, body })) return;
       const fail = state.failures.get(endpoint);
       if (fail) return route.fulfill({ status: fail, body: 'Controller request rejected' });
       let result;
@@ -114,7 +115,7 @@ test('all tabs load their empty states and mode changes reach the controller', a
 test('API errors are visible and updating the secret authenticates HTTP and WebSocket', async ({ page, dashboard: d }) => {
   d.failures.set('/configs', 401);
   await d.open();
-  await expect(page.locator('#toast')).toContainText('Failed to load overview: Controller request rejected');
+  await expect(page.locator('#toast')).toContainText('Failed to load overview: Authentication failed (HTTP 401)');
   d.failures.clear();
   const secret = 'test & ? token';
   await page.locator('#api-secret').fill(secret);
@@ -137,6 +138,172 @@ test('a dropped traffic socket reconnects and resumes updates', async ({ page, d
   await expect(page.locator('#stat-upload')).toHaveText('16.0 KB');
 });
 
+test('proxy groups start collapsed and expand independently with mouse and keyboard', async ({ page, dashboard: d }) => {
+  const members = Array.from({ length: 200 }, (_, i) => `Node ${i}`);
+  d.groups = ['select', 'url-test', 'fallback'].map(type => ({
+    name: type, type, proxies: members, now: members[0],
+  }));
+  await d.open();
+  await d.tab('Proxies');
+  const cards = page.locator('#proxy-groups-selector .group-card');
+  await expect(cards).toHaveCount(3);
+  for (const card of await cards.all()) {
+    await expect(card).not.toHaveAttribute('open');
+    await expect(card.locator('.group-count')).toHaveText('200 members');
+    await expect(card.locator('.group-current')).toHaveText('current: Node 0');
+    await expect(card.locator('.proxy-grid')).toBeHidden();
+  }
+  await cards.nth(0).locator('summary').click();
+  await expect(cards.nth(0).locator('.proxy-grid')).toBeVisible();
+  await cards.nth(1).locator('summary').focus();
+  await page.keyboard.press('Enter');
+  await expect(cards.nth(1).locator('.proxy-grid')).toBeVisible();
+  await expect(cards.nth(0).locator('.proxy-grid')).toBeVisible();
+  await expect(cards.nth(2).locator('.proxy-grid')).toBeHidden();
+  await cards.nth(1).locator('.proxy-item').first().click();
+  await expect(cards.nth(1).locator('.proxy-grid')).toBeVisible();
+  await cards.nth(1).locator('summary').focus();
+  await page.keyboard.press('Space');
+  await expect(cards.nth(1).locator('.proxy-grid')).toBeHidden();
+  await cards.nth(0).locator('summary').click();
+  await expect(cards.nth(0).locator('.proxy-grid')).toBeHidden();
+  expect(d.mutations()).toHaveLength(0);
+});
+
+test('expansion follows group names across tab reloads but resets on page reload', async ({ page, dashboard: d }) => {
+  d.groups = ['First', 'Second'].map(name => ({ name, type: 'select', proxies: ['Node A'], now: 'Node A' }));
+  await d.open();
+  await d.tab('Proxies');
+  const cards = page.locator('#proxy-groups-selector .group-card');
+  const first = cards.filter({ has: page.locator('strong', { hasText: 'First' }) });
+  await first.locator('summary').click();
+  await expect(first.locator('.proxy-grid')).toBeVisible();
+  await d.tab('Overview');
+  d.groups.reverse();
+  d.groups.push({ name: 'New', type: 'select', proxies: [], now: null });
+  await d.tab('Proxies');
+  await expect(cards).toHaveCount(3);
+  await expect(first.locator('.proxy-grid')).toBeVisible();
+  await expect(cards.first()).not.toHaveAttribute('open');
+  await expect(cards.last()).not.toHaveAttribute('open');
+  await expect(cards.last().locator('.group-count')).toHaveText('0 members');
+  await first.locator('summary').click();
+  await d.tab('Overview');
+  await d.tab('Proxies');
+  await expect(first.locator('.proxy-grid')).toBeHidden();
+  await first.locator('summary').click();
+  await expect(first.locator('.proxy-grid')).toBeVisible();
+  // Removing a group also retires its expansion state.
+  const removed = d.groups.splice(1, 1)[0];
+  await page.evaluate(() => loadProxySelector());
+  await expect(cards).toHaveCount(2);
+  d.groups.push(removed);
+  await page.evaluate(() => loadProxySelector());
+  await expect(first).not.toHaveAttribute('open');
+  await first.locator('summary').click();
+  await expect(first.locator('.proxy-grid')).toBeVisible();
+  await page.reload();
+  await d.tab('Proxies');
+  await expect(cards).toHaveCount(3);
+  await expect(page.locator('#proxy-groups-selector details[open]')).toHaveCount(0);
+  expect(d.mutations()).toHaveLength(0);
+});
+
+for (const width of [1512, 1280, 768, 641, 640, 600, 375, 320]) {
+  test(`proxy groups use two equal columns without stretching collapsed neighbours at ${width}px`, async ({ page, dashboard: d }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const members = Array.from({ length: 20 }, (_, i) => `Node ${i}`);
+    d.groups = Array.from({ length: 3 }, (_, i) => ({
+      name: `Group ${i}`, type: 'select', proxies: members, now: members[0],
+    }));
+    await d.open();
+    await d.tab('Proxies');
+    const cards = page.locator('#proxy-groups-selector .group-card');
+    await expect(cards).toHaveCount(3);
+    const [left, right, next] = await Promise.all([0, 1, 2].map(i => cards.nth(i).boundingBox()));
+    expect(left.y).toBeCloseTo(right.y);
+    expect(left.width).toBeCloseTo(right.width);
+    expect(right.x).toBeGreaterThanOrEqual(left.x + left.width);
+    expect(next.x).toBeCloseTo(left.x);
+    expect(next.y).toBeGreaterThanOrEqual(left.y + left.height);
+    await cards.first().locator('summary').click();
+    await expect(cards.first().locator('.proxy-grid')).toBeVisible();
+    await expect(cards.nth(1).locator('.proxy-grid')).toBeHidden();
+    expect((await cards.nth(1).boundingBox()).height).toBeCloseTo(right.height);
+    expect((await cards.first().boundingBox()).height).toBeGreaterThan(left.height);
+    await cards.first().locator('.proxy-item').filter({ hasText: /^Node 1$/ }).click();
+    await expect(cards.first().locator('.group-current')).toHaveText('current: Node 1');
+    await cards.first().locator('summary').click();
+    await expect(cards.first().locator('.proxy-grid')).toBeHidden();
+    expect((await cards.first().boundingBox()).height).toBeCloseTo(left.height);
+    expect(d.mutations()).toHaveLength(1);
+    expect(await page.locator('#proxy-groups-selector').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  });
+}
+
+for (const width of [600, 360]) {
+  test(`proxy groups stay two columns inside a ${width}px LuCI-style iframe`, async ({ page, dashboard: d }) => {
+    await page.setViewportSize({ width: 1512, height: 982 });
+    d.groups = ['First', 'Second', 'Third'].map(name => ({
+      name, type: 'select', proxies: ['Node A', 'Node B'], now: 'Node A',
+    }));
+    // Use the upstream LuCI iframe sizing contract, not the outer window's width.
+    await page.route(origin + '/host', route => route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><html><body style="margin:0;padding:24px"><div id="panel" style="width:${width}px"><iframe src="/ui" style="width:100%;min-height:75vh;border:none;border-radius:3px;background:#0f1923"></iframe></div></body></html>`,
+    }));
+    await page.goto(origin + '/host');
+    const frame = page.frameLocator('iframe');
+    await frame.locator('nav').getByRole('button', { name: 'Proxies', exact: true }).click();
+    const cards = frame.locator('#proxy-groups-selector .group-card');
+    await expect(cards).toHaveCount(3);
+    const [left, right] = await Promise.all([0, 1].map(i => cards.nth(i).boundingBox()));
+    expect(left.y).toBeCloseTo(right.y);
+    expect(left.width).toBeCloseTo(right.width);
+    expect(right.x).toBeGreaterThanOrEqual(left.x + left.width);
+    await cards.first().locator('summary').click();
+    await expect(cards.first().locator('.proxy-grid')).toBeVisible();
+    await cards.first().locator('.proxy-item').filter({ hasText: 'Node B' }).click();
+    await expect(cards.first().locator('.group-current')).toHaveText('current: Node B');
+    expect(await cards.first().evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    // A narrower host panel must neither reset expansion nor switch to one column.
+    await page.locator('#panel').evaluate((el, value) => { el.style.width = value + 'px'; }, width - 40);
+    await expect(cards.first().locator('.proxy-grid')).toBeVisible();
+    const [resizedLeft, resizedRight] = await Promise.all([0, 1].map(i => cards.nth(i).boundingBox()));
+    expect(resizedLeft.y).toBeCloseTo(resizedRight.y);
+    expect(resizedRight.x).toBeGreaterThanOrEqual(resizedLeft.x + resizedLeft.width);
+    expect(await cards.first().evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect(d.mutations()).toHaveLength(1);
+  });
+}
+
+test('collapsed headers fit a narrow screen even with long group and current names', async ({ page, dashboard: d }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  d.groups = [{ name: 'Group'.repeat(40), type: 'select', proxies: ['Node'.repeat(50)], now: 'Node'.repeat(50) }];
+  await d.open();
+  await d.tab('Proxies');
+  const card = page.locator('#proxy-groups-selector .group-card');
+  await expect(card.locator('.group-current')).toBeVisible();
+  expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await card.locator('summary').click();
+  await expect(card.locator('.proxy-grid')).toBeVisible();
+  expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test('selection errors keep the group open and preserve the current selection', async ({ page, dashboard: d }) => {
+  d.groups = [{ name: 'Test', type: 'select', proxies: ['Node A', 'Node B'], now: 'Node A' }];
+  await d.open();
+  await d.tab('Proxies');
+  const card = page.locator('#proxy-groups-selector .group-card');
+  await card.locator('summary').click();
+  d.failures.set('/api/proxy-groups/Test/select', 500);
+  await card.locator('.proxy-item').filter({ hasText: 'Node B' }).click();
+  await expect(page.locator('#toast')).toContainText('Failed: Request rejected (HTTP 500)');
+  await expect(card.locator('.proxy-grid')).toBeVisible();
+  await expect(card.locator('.proxy-item.selected')).toHaveText('Node A');
+  await expect(card.locator('.group-current')).toHaveText('current: Node A');
+});
+
 test('proxy names render as text and selection uses encoded group names', async ({ page, dashboard: d }) => {
   const name = 'Group / " <b>special</b>';
   const proxy = '<img src=x onerror="throw Error(1)">';
@@ -145,8 +312,14 @@ test('proxy names render as text and selection uses encoded group names', async 
   await d.tab('Proxies');
   await expect(page.locator('.group-header strong')).toHaveText(name);
   await expect(page.locator('#proxy-groups-selector img, #proxy-groups-selector b')).toHaveCount(0);
+  await page.locator('.group-header').click();
   await page.locator('.proxy-item').filter({ hasText: proxy }).click();
   await expect(page.locator('.proxy-item.selected')).toHaveText(proxy);
+  await expect(page.locator('.proxy-grid')).toBeVisible();
+  await page.locator('.group-header').click();
+  await expect(page.locator('.proxy-grid')).toBeHidden();
+  await expect(page.locator('.group-current')).toHaveText('current: ' + proxy);
+  await expect(page.locator('#proxy-groups-selector img, #proxy-groups-selector b')).toHaveCount(0);
   expect(d.mutations()).toContainEqual(expect.objectContaining({ endpoint: `/api/proxy-groups/${encodeURIComponent(name)}/select`, method: 'PUT', body: { name: proxy } }));
 });
 
@@ -216,11 +389,122 @@ test('failed mutations preserve form values and save reports success and failure
   await page.locator('#sub-name').fill('Retry me');
   await page.locator('#sub-url').fill('https://example.test/sub');
   await page.locator('#tab-subscriptions').getByRole('button', { name: 'Add', exact: true }).click();
-  await expect(page.locator('#toast')).toContainText('Failed: Controller request rejected');
+  await expect(page.locator('#toast')).toContainText('Failed: Request rejected (HTTP 500)');
   await expect(page.locator('#sub-name')).toHaveValue('Retry me');
   await page.getByRole('button', { name: 'Save Config' }).click();
   await expect(page.locator('#toast')).toHaveText('Config saved to disk');
   d.failures.set('/api/config/save', 500);
   await page.getByRole('button', { name: 'Save Config' }).click();
-  await expect(page.locator('#toast')).toContainText('Save failed: Controller request rejected');
+  await expect(page.locator('#toast')).toContainText('Save failed: Request rejected (HTTP 500)');
+});
+
+
+test('traffic and connections have independent freshness after failure and recovery', async ({ page, dashboard: d }) => {
+  await d.open();
+  await expect(page.locator('#traffic-status')).toHaveText('Live');
+  await expect(page.locator('#connections-status')).toHaveText('Live');
+  d.failures.set('/connections', 503);
+  await expect(page.locator('#connections-status')).toContainText('Stale');
+  await expect(page.locator('#stat-connections')).toHaveText('1');
+  await expect(page.locator('#traffic-status')).toHaveText('Live');
+  d.sockets[0].send('invalid-private-payload');
+  await expect(page.locator('#traffic-status')).toContainText('Stale');
+  d.sockets[0].send(JSON.stringify({up: 4096, down: 8192}));
+  await expect(page.locator('#traffic-status')).toHaveText('Live');
+  d.failures.clear();
+  await expect(page.locator('#connections-status')).toHaveText('Live');
+  d.sockets[0].close({ code: 1011 });
+  await expect(page.locator('#traffic-status')).toContainText('Stale');
+  await expect(page.locator('#stat-upload')).toHaveText('4.0 KB');
+  await expect.poll(() => d.sockets.length).toBe(2);
+  await expect(page.locator('#traffic-status')).toHaveText('Live');
+});
+
+test('a pending group selection prevents a second engine write but not other groups', async ({ page, dashboard: d }) => {
+  d.groups = ['one', 'two'].map(name => ({ name, type: 'select', proxies: ['A', 'B', 'C'], now: 'C' }));
+  let release;
+  const gate = new Promise(resolve => release = resolve);
+  d.handle = async (route, r) => {
+    if (r.endpoint === '/api/proxy-groups/one/select' && r.body.name === 'A') await gate;
+    return false;
+  };
+  await d.open(); await d.tab('Proxies');
+  const cards = page.locator('#proxy-groups-selector .group-card');
+  await cards.nth(0).locator('summary').click();
+  await cards.nth(1).locator('summary').click();
+  await cards.nth(0).locator('[data-proxy="A"]').click();
+  await expect.poll(() => d.mutations().length).toBe(1);
+  await cards.nth(0).locator('[data-proxy="B"]').dispatchEvent('click');
+  await cards.nth(1).locator('[data-proxy="B"]').click();
+  await expect.poll(() => d.groups[1].now).toBe('B');
+  expect(d.mutations().filter(r => r.endpoint === '/api/proxy-groups/one/select')).toHaveLength(1);
+  expect(d.groups[0].now).toBe('C');
+  release();
+  await expect(cards.nth(0).locator('.selected')).toHaveText('A');
+  expect(d.groups.map(g => g.now)).toEqual(['A', 'B']);
+});
+
+test('late group reads cannot replace a confirmed selection', async ({ page, dashboard: d }) => {
+  d.groups = [{ name: 'one', type: 'select', proxies: ['A', 'B'], now: 'A' }];
+  await d.open(); await d.tab('Proxies');
+  await page.locator('.group-card summary').click();
+  let release;
+  const gate = new Promise(resolve => release = resolve);
+  let held = false;
+  d.handle = async (route, r) => {
+    if (!held && r.endpoint === '/api/proxy-groups' && r.method === 'GET') {
+      held = true; const snapshot = structuredClone(d.groups);
+      await gate; await route.fulfill({json: snapshot}); return true;
+    }
+    return false;
+  };
+  await page.evaluate(() => { void loadProxySelector(); });
+  await expect.poll(() => held).toBe(true);
+  await page.locator('[data-proxy="B"]').click();
+  await expect.poll(() => d.groups[0].now).toBe('B');
+  release();
+  await expect(page.locator('.group-current')).toHaveText('current: B');
+  await expect(page.locator('.selected')).toHaveText('B');
+});
+
+for (const failure of [404, 503, 'invalid', 'timeout']) {
+  test(`subscription refresh ${failure} retains last good data and gives safe feedback`, async ({ page, dashboard: d }) => {
+    d.subscriptions = [{name: 'fixture', url: 'https://example.test/sub', proxy_count: 7, group_count: 2, rule_count: 3, last_updated: 1}];
+    d.handle = async (route, r) => {
+      if (!r.endpoint.endsWith('/refresh')) return false;
+      if (failure === 'timeout') { await route.abort('timedout'); return true; }
+      await route.fulfill(failure === 'invalid' ? {status: 200, body: '{private-secret'} : {status: failure, body: 'https://private.test/?token=private-secret'});
+      return true;
+    };
+    await d.open(); await d.tab('Subscriptions');
+    await page.getByRole('button', {name: 'Refresh', exact: true}).click();
+    await expect(page.locator('#toast')).toContainText('last valid configuration');
+    await expect(page.locator('#toast')).not.toContainText('private-secret');
+    await expect(page.locator('#sub-list')).toContainText('7');
+    d.handle = null;
+    await page.getByRole('button', {name: 'Refresh', exact: true}).click();
+    await expect(page.locator('#toast')).toContainText('Refreshed');
+  });
+}
+
+
+test('silent controller requests finish at the deadline and freshness recovers only with valid data', async ({ page, dashboard: d }) => {
+  await page.clock.install();
+  await d.open();
+  await expect(page.locator('#connections-status')).toHaveText('Live');
+  d.handle = async (route, r) => r.endpoint === '/connections';
+  await page.clock.fastForward(2000);
+  await expect.poll(() => d.requests.filter(r => r.endpoint === '/connections').length).toBeGreaterThan(1);
+  await page.clock.fastForward(11000);
+  await expect(page.locator('#connections-status')).toContainText('Stale');
+  await expect(page.locator('#traffic-status')).toContainText('Stale');
+  await expect(page.locator('#controller-status')).toContainText('unavailable');
+  await expect(page.locator('#stat-connections')).toHaveText('1');
+  d.handle = null;
+  await page.clock.fastForward(2000);
+  await expect(page.locator('#connections-status')).toHaveText('Live');
+  await expect(page.locator('#traffic-status')).toContainText('Stale');
+  d.sockets[0].send(JSON.stringify({up: 2, down: 4}));
+  await expect(page.locator('#traffic-status')).toHaveText('Live');
+  await expect(page.locator('#controller-status')).toContainText('node health not checked');
 });

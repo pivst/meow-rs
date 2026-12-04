@@ -10,6 +10,11 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- The built-in `/ui` dashboard starts proxy groups collapsed, with the group
+  type, member count and current node in each header, and lays the cards out in
+  two columns that also fit narrow embedded frames. Traffic, connections and
+  the controller show whether their data is live or waiting, and controller
+  requests that never answer end at a deadline instead of hanging the page.
 - `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
   without an explicit `?proxy=`/`#PROXY` tag dials through the tunnel's rule
   engine, with the rules matched against the upstream DNS server itself

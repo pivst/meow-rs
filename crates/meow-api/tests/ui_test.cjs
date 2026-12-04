@@ -45,7 +45,7 @@ function dashboard(protocol = 'http:', hash = '') {
       return { ok: true, json: async () => path === '/configs'
         ? { mode: 'rule', 'mixed-port': 7890 } : { connections: [{ id: 'test' }] } };
     },
-    WebSocket, URL, URLSearchParams, console,
+    WebSocket, URL, URLSearchParams, AbortController, console,
     setInterval: callback => { events.poll = callback; },
     setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
     clearTimeout: id => timers.delete(id),
@@ -64,8 +64,9 @@ test('overview and polling finish without waiting for the endless traffic body',
   assert.ok(!ui.requests.includes('/traffic'));
 });
 
-test('one traffic socket renders multiple samples and reconnects after disconnect', () => {
+test('one traffic socket renders multiple samples and reconnects after disconnect', async () => {
   const ui = dashboard();
+  await settle();
   ui.events.pageshow();
   const socket = ui.sockets[0];
   socket.onmessage({ data: '{"up":1024,"down":2048}' });
@@ -77,30 +78,34 @@ test('one traffic socket renders multiple samples and reconnects after disconnec
   assert.equal(ui.timers.size, 1);
   [...ui.timers.values()][0]();
   assert.equal(ui.sockets.length, 2);
+  await settle();
   assert.equal(ui.timers.size, 0);
 });
 
-test('changing credentials replaces the socket and preserves secure WebSocket URLs', () => {
+test('changing credentials replaces the socket and preserves secure WebSocket URLs', async () => {
   const ui = dashboard('https:');
   ui.events.pageshow();
   const previous = ui.sockets[0];
   ui.element('api-secret').change({ target: { value: 'test & ? token' } });
   assert.equal(previous.closed, true);
+  await settle();
   assert.equal(ui.timers.size, 0);
   assert.equal(ui.sockets[1].url.protocol, 'wss:');
   assert.equal(ui.sockets[1].url.searchParams.get('token'), 'test & ? token');
 });
 
-test('leaving the page cancels retries; restoring it opens a fresh socket', () => {
+test('leaving the page cancels retries; restoring it opens a fresh socket', async () => {
   const ui = dashboard();
   ui.events.pageshow();
   ui.sockets[0].close();
   ui.events.pagehide();
+  await settle();
   assert.equal(ui.timers.size, 0);
   ui.events.pageshow();
   assert.equal(ui.sockets.length, 2);
   ui.events.pagehide();
   assert.equal(ui.sockets[1].closed, true);
+  await settle();
   assert.equal(ui.timers.size, 0);
 });
 
