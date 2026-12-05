@@ -60,6 +60,10 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- A truncated UDP DNS response retries over TCP with the socket factory
+  selected at the start of the exchange, even if a custom factory is
+  installed while the UDP query is in flight.
+
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to
