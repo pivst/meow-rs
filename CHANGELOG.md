@@ -56,6 +56,12 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- SOCKS5 and TUN UDP flows now resolve destinations lazily, like TCP.
+  Domain matches can pass the hostname to the outbound without a local
+  DNS lookup. IP rules still resolve when reached, and DIRECT resolves
+  names when it dials. Fake-IP flows keep their original destination
+  as their session key and reply source.
+
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to

@@ -7,11 +7,10 @@
 //! which point this future returns and every per-destination outbound conn +
 //! reply task is dropped).
 //!
-//! Routing mirrors `meow_tunnel::udp::handle_udp`: fake-IP rewrite → pre-resolve
-//! → rule match → `dial_udp`. A bounded per-association
-//! NAT (`SessionKey -> session`, keying on address or hostname) dedups outbound
-//! conns; each session task performs its own dial then writes queued datagrams
-//! in order while a nested reply task pumps server→client traffic back.
+//! Each session rewrites fake IPs, routes lazily, and calls `dial_udp`.
+//! A bounded per-association NAT keys sessions by the client's destination.
+//! Each session writes queued datagrams in order while a nested reply task
+//! pumps server→client traffic back.
 
 use meow_common::atomic::AtomicU;
 use std::collections::HashMap;
@@ -246,36 +245,16 @@ fn handle_client_datagram(
     }
     let host = Metadata::lower_host(&host);
     let payload = &datagram[data_off..];
-    // The destination the client claimed, captured before
-    // `pre_handle_metadata` can clear `dst_ip` on a fake-IP rewrite: a
-    // flow committed to a `type: dns` leaf echoes this address as the
-    // reply source, never a resolved replacement (issue #974).
+    // Key on the client's claim before enrichment. Fake IPs that recover
+    // the same hostname still need separate sessions and reply sources.
     let claimed = dst_ip
         .or_else(|| metadata_ip_literal(&host))
         .map(|ip| SocketAddr::new(ip.to_canonical(), dst_port));
-
-    // Provisional session key — identical to the post-pipeline key for
-    // every input that survives `pre_handle_metadata` unchanged: `dst_ip`
-    // canonicalized, a domain-typed IP literal folded in
-    // (`metadata_ip_literal`, the same fold the pipeline runs), else the
-    // lowercased host. A fake-IP input necessarily misses the lookup:
-    // stored keys are built post-rewrite, where `dst_ip` is cleared to
-    // `None` — `Addr(fake-ip)` can never exist in the table. Only a miss
-    // pays the probe (issue #648).
-    //
-    // The equivalence holds within one resolver generation: a live
-    // `Addr(ip)` session whose `ip` only enters the fake-IP range after a
-    // config reload that swaps the pool keeps delivering (it was
-    // legitimately established) — the shape tproxy's dispatch has always
-    // had.
-    let provisional = match dst_ip
-        .or_else(|| metadata_ip_literal(&host))
-        .map(|ip| ip.to_canonical())
-    {
-        Some(ip) => SessionKey::Addr(SocketAddr::new(ip, dst_port)),
+    let key = match claimed {
+        Some(addr) => SessionKey::Addr(addr),
         None => SessionKey::Host(host.clone(), dst_port),
     };
-    match deliver_to_existing(nat, &provisional, payload) {
+    match deliver_to_existing(nat, &key, payload) {
         Deliver::Done => return Ok(()),
         Deliver::Miss => {}
     }
@@ -300,40 +279,14 @@ fn handle_client_datagram(
 
     // Drop an unmapped fake-IP destination before it spawns a session —
     // a stale-datagram flood would otherwise churn a spawn+evict per
-    // packet (issue #618). The call also folds a domain-typed literal
-    // (`ATYP_DOMAIN "198.18.0.9"`) into `dst_ip` and rescues via a
-    // surviving name; it is idempotent, and the session task re-checks.
+    // packet (issue #618). This also folds domain-typed IP literals and
+    // recovers the fake-IP hostname for the session's route lookup.
     if matches!(
         inner.pre_handle_metadata(&mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
         debug!("socks5 udp: drop datagram to unmapped fake-ip {dst_ip:?}:{dst_port}");
         return Ok(());
-    }
-
-    // Domain-form destinations key the session by `host:port`: resolution
-    // happens inside the session task, so a slow lookup cannot stall the
-    // read loop, and the session pins the resolved address for its life
-    // (the old per-datagram resolution could churn connections on DNS
-    // round-robin — pinning is what QUIC wants). Two names resolving to
-    // one address now get independent sessions — same routing semantics,
-    // slightly finer dedup granularity. The key is built from the
-    // lowercased `metadata.host` so `EXAMPLE.com` and `example.com` share
-    // one session.
-    let key = match metadata.dst_ip {
-        Some(ip) => SessionKey::Addr(SocketAddr::new(ip, dst_port)),
-        None => SessionKey::Host(metadata.host.clone(), dst_port),
-    };
-
-    // The post-pipeline key differs from the provisional one only when
-    // the probe rewrote a fake-IP destination — try the rewritten key
-    // once more before paying for a session (a stale datagram to a still-
-    // allocated mapping rejoins the existing Host-keyed session).
-    if key != provisional {
-        match deliver_to_existing(nat, &key, payload) {
-            Deliver::Done => return Ok(()),
-            Deliver::Miss => {}
-        }
     }
 
     start_session(
@@ -488,8 +441,8 @@ fn evict_for_admission(nat: &mut HashMap<SessionKey, Session>) {
 /// write queued client datagrams in order while a reply task pumps
 /// server→client traffic back. Exiting for any reason marks `dead` so the
 /// next datagram re-establishes (issue #514). `claimed` is the pre-resolution
-/// socket form of the request — a `type: dns`-committed flow echoes it as
-/// the reply source verbatim (issue #974).
+/// socket form of the request, used to restore the client-facing reply
+/// source for fake-IP and `type: dns` flows.
 #[allow(
     clippy::too_many_arguments,
     reason = "session state: the tunnel, relay socket, metadata, claimed destination, client endpoint and the NAT bookkeeping are all moved in, not computed here"
@@ -517,55 +470,25 @@ async fn run_session(
     // session (issue #695): its socket may predate the new outbound binding.
     let mut flush = inner.udp_flush_watch();
 
-    let outcome = async {
-        if matches!(
-            inner.pre_handle_metadata(&mut metadata),
-            meow_tunnel::PreHandleVerdict::Drop
-        ) {
-            return Err("unmapped fake-ip destination".into());
-        }
-        // UDP keeps the eager pre_resolve (no lazy enrichment): transports
-        // dial `dst_ip` regardless of what the rules demand.
-        inner.pre_resolve(&mut metadata).await;
-        let probed = inner.resolve_udp_dst(&mut metadata).await;
-
-        // Client UDP follows the configured routing policy, including port 53.
-        // `_route` pins this generation's dialer registry across `dial_udp`
-        // (issue #533 review). A `resolve_udp_dst` probe already produced
-        // the committed decision — use it so the direct-nameserver verdict
-        // and the route agree (issue #974).
-        let resolved = match probed {
-            Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
-        };
+    let establish = async {
+        // Admission already rewrote any fake IP. Remember its claimed
+        // address before rules or the outbound can add a real address.
+        let fake_ip = claimed
+            .filter(|_| metadata.dst_ip.is_none())
+            .map(|addr| addr.ip());
+        // Like TCP, resolve the name only if the rule scan needs an IP.
+        // The route pins the dialer registry through establishment (#533).
         let Some(ResolvedTarget {
             adapter: proxy,
             rule_name,
             rule_payload,
             route: _route,
-        }) = resolved
+        }) = inner.resolve_proxy_lazy(&mut metadata).await
         else {
             return Err(format!(
                 "no matching rule for {}",
                 metadata.remote_address()
             ));
-        };
-        // A `type: dns` leaf never contacts the destination — its conn only
-        // echoes this addr back as the reply source, so mandatory
-        // pre-resolution must not gate it and the CLAIMED destination is
-        // what gets stamped (a fake-IP flow's recovered host must not
-        // rewrite replies to the resolved IP). Transports keep requiring
-        // `dst_ip` — they actually dial it (issue #974 review).
-        let dst_addr = if proxy.adapter_type() == meow_common::AdapterType::Dns {
-            metadata.dns_udp_dst(claimed)
-        } else {
-            let Some(dst_ip) = metadata.dst_ip else {
-                return Err(format!(
-                    "dst_ip not resolved for {}",
-                    metadata.remote_address()
-                ));
-            };
-            SocketAddr::new(dst_ip, metadata.dst_port)
         };
         info!(
             "UDP {} --> {} match {} using {}",
@@ -575,17 +498,23 @@ async fn run_session(
             UsingProxy::new(proxy.as_ref(), &metadata)
         );
 
-        let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
-            inner
-                .dial_udp(proxy.as_ref(), &metadata)
+        let (conn, dst_addr) =
+            crate::udp_route::dial(&inner, proxy.as_ref(), &mut metadata, claimed)
                 .await
-                .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
-        );
-        Ok((conn, dst_addr))
-    }
-    .await;
+                .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?;
+        Ok((
+            Arc::<dyn meow_common::ProxyPacketConn>::from(conn),
+            dst_addr,
+            fake_ip,
+        ))
+    };
+    let outcome = tokio::select! {
+        biased;
+        () = flush.flushed() => return,
+        outcome = establish => outcome,
+    };
 
-    let (conn, dst_addr) = match outcome {
+    let (conn, dst_addr, fake_ip) = match outcome {
         Ok(v) => v,
         Err(e) => {
             // Computed after enrichment so a fake-IP destination logs its
@@ -595,6 +524,13 @@ async fn run_session(
         }
     };
 
+    // A local socket may have resolved the name through direct-nameserver,
+    // so its actual peer takes precedence over an IP filled by the rules.
+    let reply_ip = conn
+        .local_udp_destination(dst_addr)
+        .map(|addr| addr.ip())
+        .or(metadata.dst_ip)
+        .map(|ip| ip.to_canonical());
     // Reply reader: server→client. Wraps each datagram in the SOCKS5 UDP
     // header and sends it back to the client's UDP source address. The
     // `select!` below treats its exit as session death (a conn that cannot
@@ -613,7 +549,17 @@ async fn run_session(
             let mut rbuf = vec![0u8; 65535];
             while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
                 let mut out: SmallVec<[u8; 1500]> = SmallVec::new();
-                encode_udp_header(&mut out, &src);
+                // A name-bound association has no local IP to compare.
+                let from = match fake_ip {
+                    Some(ip)
+                        if src.ip().is_unspecified()
+                            || reply_ip.is_none_or(|addr| addr == src.ip().to_canonical()) =>
+                    {
+                        SocketAddr::new(ip, src.port())
+                    }
+                    _ => src,
+                };
+                encode_udp_header(&mut out, &from);
                 out.extend_from_slice(&rbuf[..m]);
                 if relay.send_to(&out, client).await.is_err() {
                     break;
@@ -1320,115 +1266,209 @@ mod tests {
         }
     }
 
-    /// Fake-IP datagrams must rejoin the single `Host`-keyed session via the
-    /// post-probe second lookup — the provisional `Addr(fake-ip)` key can
-    /// never exist in the table, so a missing second lookup would spawn a
-    /// replacement session per datagram (issue #648 review). `Arc::ptr_eq`
-    /// on the session's `dead` flag distinguishes "rejoined the same
-    /// session" from "evicted and respawned an identical-looking one".
-    #[tokio::test]
-    async fn fake_ip_datagrams_rejoin_single_session() {
-        // Parked conn keeps the session alive — a FlakyUdpProxy-style conn
-        // that dies instantly would let a respawn masquerade as a rejoin.
-        let proxy = Arc::new(ParkedUdpProxy {
-            gates: Arc::default(),
-            dials: std::sync::atomic::AtomicUsize::new(0),
-            health: meow_common::ProxyHealth::new(),
-        });
-        // `in_fake_ip_range`/`reverse_lookup` consult pools, not the DNS
-        // mode — a v4 pool alone drives the rewrite path. The session task
-        // re-resolves the recovered host for `dst_ip` before `dial_udp`;
-        // pin it via `hosts:` (the only upstream-free resolution source).
-        let mut hosts: meow_trie::DomainTrie<meow_dns::HostEntry> = meow_trie::DomainTrie::new();
-        hosts.insert(
-            "example.com",
-            meow_dns::HostEntry::Addresses(vec!["93.184.216.34".parse().unwrap()]),
-        );
-        let mut resolver = meow_dns::Resolver::new(
-            vec![],
-            vec![],
-            meow_common::DnsMode::FakeIp,
-            hosts,
-            true,
-            true,
-        );
-        let pool = std::sync::Arc::new(
-            meow_dns::fakeip::Pool::new(
-                "198.18.0.0/16".parse().unwrap(),
-                std::sync::Arc::new(meow_dns::fakeip::MemoryStore::new(1024)),
+    use crate::udp_route::test_support::{
+        assert_no_dns_query, dns_answer, route_fixture, udp_reply, HOST, PORT, TIMEOUT,
+    };
+    use meow_proxy::dialer::UdpTarget;
+    use meow_rules::{domain::DomainRule, final_rule::FinalRule, ipcidr::IpCidrRule};
+
+    struct Association {
+        tunnel: Tunnel,
+        relay: Arc<UdpSocket>,
+        client: UdpSocket,
+        nat: HashMap<SessionKey, Session>,
+    }
+
+    impl Association {
+        async fn new(tunnel: Tunnel) -> Self {
+            Self {
+                tunnel,
+                relay: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                client: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                nat: HashMap::new(),
+            }
+        }
+
+        fn send(&mut self, target: &UdpTarget, payload: &[u8]) {
+            let mut packet = SmallVec::new();
+            match target {
+                UdpTarget::Addr(addr) => encode_udp_header(&mut packet, addr),
+                UdpTarget::Name { host, port } => {
+                    packet.extend_from_slice(&[0, 0, 0, ATYP_DOMAIN, host.len() as u8]);
+                    packet.extend_from_slice(host.as_bytes());
+                    packet.extend_from_slice(&port.to_be_bytes());
+                }
+            }
+            packet.extend_from_slice(payload);
+            handle_client_datagram(
+                self.tunnel.inner(),
+                &self.relay,
+                &mut self.nat,
+                &packet,
+                self.client.local_addr().unwrap(),
+                &Metadata::default(),
             )
-            .unwrap(),
-        );
-        let fake_ip = pool.lookup("example.com");
-        resolver.set_fakeip_v4(pool);
-        let resolver = std::sync::Arc::new(resolver);
-        let tunnel = meow_tunnel::Tunnel::new(resolver);
-        let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
-        let mut proxies = res.proxies;
-        proxies.insert(
-            "parked-udp".into(),
-            Arc::clone(&proxy) as Arc<dyn meow_common::Proxy>,
-        );
-        tunnel.update_proxies(proxies, res.dialer_registry);
-        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
-            "parked-udp",
-        ))]);
+            .unwrap();
+        }
 
-        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let inner = Arc::clone(tunnel.inner());
-        let mut nat: HashMap<SessionKey, Session> = HashMap::new();
-        let client: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-        let inbound = Metadata::default();
-        let dst = SocketAddr::new(fake_ip, 443);
-        let mut packet: SmallVec<[u8; 1500]> = SmallVec::new();
-        encode_udp_header(&mut packet, &dst);
-        packet.extend_from_slice(b"first");
+        async fn reply(&self, source: SocketAddr, payload: &[u8]) {
+            let (packet, relay) = udp_reply(&self.client).await;
+            assert_eq!(relay, self.relay.local_addr().unwrap());
+            let (ip, host, port, offset) = parse_udp_request(&packet).unwrap();
+            assert!(host.is_empty());
+            assert_eq!((ip, port), (Some(source.ip()), source.port()));
+            assert_eq!(&packet[offset..], payload);
+        }
+    }
 
-        // Datagram 1: provisional `Addr(fake-ip)` provably misses; the probe
-        // rewrites to `Host("example.com")` and spawns one session.
-        handle_client_datagram(&inner, &relay, &mut nat, &packet, client, &inbound).unwrap();
-        assert_eq!(nat.len(), 1);
-        let host_key = SessionKey::Host("example.com".into(), 443);
-        assert!(
-            nat.contains_key(&host_key),
-            "fake-ip datagram must key the session by rewritten host, got keys: {:?}",
-            nat.keys().collect::<Vec<_>>()
-        );
-
-        // Wait for the session to finish establishing so the entry is
-        // stable, then pin its identity.
-        assert!(
-            eventually(Duration::from_secs(2), || {
-                proxy.dials.load(Ordering::Relaxed) == 1
-            })
-            .await,
-            "session never dialed"
-        );
-        let dead_flag = Arc::clone(&nat.get(&host_key).unwrap().dead);
-
-        // Datagram 2 (same fake ip): provisional misses, probe rewrites,
-        // second lookup hits the SAME session — ptr_eq fails if the code
-        // spawned a replacement instead.
-        handle_client_datagram(&inner, &relay, &mut nat, &packet, client, &inbound).unwrap();
-        assert_eq!(nat.len(), 1, "rejoin must not spawn a second session");
-        assert!(
-            Arc::ptr_eq(&dead_flag, &nat.get(&host_key).unwrap().dead),
-            "datagram 2 must rejoin session 1, not evict-and-respawn it"
-        );
+    #[tokio::test]
+    async fn domain_udp_uses_hostname_without_local_dns() {
+        let (tunnel, dns, mut writes) = route_fixture(false, true).await;
+        tunnel.update_rules(vec![
+            Box::new(DomainRule::new(HOST, "first")),
+            Box::new(IpCidrRule::new("203.0.113.0/24", "REJECT", false, false).unwrap()),
+            Box::new(FinalRule::new("REJECT")),
+        ]);
+        let mut assoc = Association::new(tunnel).await;
+        let target = UdpTarget::named(HOST, PORT);
+        assoc.send(&target, b"domain");
         assert_eq!(
-            proxy.dials.load(Ordering::Relaxed),
-            1,
-            "rejoin must not re-dial"
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", target))
+        );
+        assert_no_dns_query(&dns);
+    }
+
+    #[tokio::test]
+    async fn ip_rule_resolves_udp_destination() {
+        let (tunnel, dns, mut writes) = route_fixture(false, true).await;
+        tunnel.update_rules(vec![
+            Box::new(IpCidrRule::new("203.0.113.0/24", "first", false, false).unwrap()),
+            Box::new(FinalRule::new("REJECT")),
+        ]);
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(&UdpTarget::named(HOST, PORT), b"ip rule");
+        let ip = [203, 0, 113, 12];
+        dns_answer(&dns, ip).await;
+        let target = SocketAddr::from((ip, PORT));
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", UdpTarget::Addr(target)))
+        );
+        assoc.reply(target, b"ip rule").await;
+        assert_no_dns_query(&dns);
+    }
+
+    #[tokio::test]
+    async fn direct_udp_resolves_through_direct_nameserver_at_dial() {
+        let main_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw = meow_config::parse_raw_yaml(&format!(
+            "ipv6: false\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: ['{}']\n  direct-nameserver: ['{}']\n",
+            main_dns.local_addr().unwrap(),
+            direct_dns.local_addr().unwrap()
+        ))
+        .unwrap();
+        let dns =
+            meow_config::parse_dns_from_raw(&raw, None, &HashMap::new(), None, None, None, None)
+                .await
+                .unwrap();
+        let fake = dns.resolver.lookup_ipv4(HOST).await.unwrap();
+        let tunnel = Tunnel::new(dns.resolver);
+        tunnel.update_rules(vec![Box::new(DomainRule::new(HOST, "DIRECT"))]);
+        let mut assoc = Association::new(tunnel).await;
+        let requested = SocketAddr::new(fake, target.local_addr().unwrap().port());
+        assoc.send(&UdpTarget::Addr(requested), b"direct");
+        dns_answer(&direct_dns, [127, 0, 0, 1]).await;
+
+        let (payload, source) = udp_reply(&target).await;
+        assert_eq!(payload, b"direct");
+        target.send_to(&payload, source).await.unwrap();
+        assoc.reply(requested, b"direct").await;
+        assert_no_dns_query(&main_dns);
+        assert_no_dns_query(&direct_dns);
+    }
+
+    #[tokio::test]
+    async fn literal_only_udp_retries_without_rerouting() {
+        let (tunnel, dns, mut writes) = route_fixture(false, false).await;
+        tunnel.update_rules(vec![
+            // This rule would reject if the route were evaluated again
+            // after the literal-only adapter triggered DNS.
+            Box::new(IpCidrRule::new("203.0.113.0/24", "REJECT", false, true).unwrap()),
+            Box::new(DomainRule::new(HOST, "first")),
+        ]);
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(&UdpTarget::named(HOST, PORT), b"literal retry");
+        let ip = [203, 0, 113, 12];
+        dns_answer(&dns, ip).await;
+        let target = SocketAddr::from((ip, PORT));
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", UdpTarget::Addr(target)))
+        );
+        assoc.reply(target, b"literal retry").await;
+        assert_no_dns_query(&dns);
+    }
+
+    #[tokio::test]
+    async fn fake_ip_aliases_keep_separate_sessions_and_reply_sources() {
+        let (tunnel, dns, mut writes) = route_fixture(true, true).await;
+        let resolver = tunnel.resolver();
+        // A and AAAA for the same name are separate fake destinations.
+        // The test outbound resolves both name-bound associations to the
+        // same real address.
+        let v4 = SocketAddr::new(resolver.lookup_ipv4(HOST).await.unwrap(), PORT);
+        let v6 = SocketAddr::new(resolver.lookup_ipv6(HOST).await.unwrap(), PORT);
+        let mut assoc = Association::new(tunnel).await;
+        for (addr, payload) in [(v4, b"v4"), (v6, b"v6"), (v4, b"v4")] {
+            assoc.send(&UdpTarget::Addr(addr), payload);
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+                Some(("first", UdpTarget::named(HOST, PORT)))
+            );
+            assoc.reply(addr, payload).await;
+        }
+        assert_eq!(assoc.nat.len(), 2);
+        assert!(assoc.nat.contains_key(&SessionKey::Addr(v4)));
+        assert!(assoc.nat.contains_key(&SessionKey::Addr(v6)));
+        let stale = "198.18.7.7:443".parse().unwrap();
+        assoc.send(&UdpTarget::Addr(stale), b"unmapped");
+        assert_eq!(
+            assoc.nat.len(),
+            2,
+            "unmapped FakeIP must not create a session"
+        );
+        assert_no_dns_query(&dns);
+    }
+
+    #[tokio::test]
+    async fn established_udp_session_keeps_its_first_route() {
+        let (tunnel, dns, mut writes) = route_fixture(false, true).await;
+        let mut assoc = Association::new(tunnel).await;
+        let target = UdpTarget::named(HOST, PORT);
+        assoc.send(&target, b"before");
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", target.clone()))
         );
 
-        // An UNMAPPED in-range ip (stale row / never allocated) drops before
-        // any session is created — the #618 flood guard still runs pre-spawn.
-        let stale = SocketAddr::new("198.18.7.7".parse().unwrap(), 443);
-        let mut stale_pkt: SmallVec<[u8; 1500]> = SmallVec::new();
-        encode_udp_header(&mut stale_pkt, &stale);
-        stale_pkt.extend_from_slice(b"stale");
-        handle_client_datagram(&inner, &relay, &mut nat, &stale_pkt, client, &inbound).unwrap();
-        assert_eq!(nat.len(), 1, "unmapped fake-ip datagram must not spawn");
+        assoc
+            .tunnel
+            .update_rules(vec![Box::new(FinalRule::new("second"))]);
+        assoc.send(&target, b"after");
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", target))
+        );
+        let new = UdpTarget::named(HOST, PORT + 1);
+        assoc.send(&new, b"new");
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("second", new))
+        );
+        assert_no_dns_query(&dns);
     }
 
     #[test]
