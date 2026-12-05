@@ -666,8 +666,12 @@ impl ProxyAdapter for WireGuardAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        // `PumpHandle::drop` sends Shutdown and detaches the task.
-        drop(handle);
+        // A dial awaiting its reply still owns a handle. Stop the actor
+        // now so it drops pending replies and the old endpoint even if
+        // that dial prevents `PumpHandle::drop` from running yet.
+        if let Some(task) = handle.as_ref().and_then(|handle| handle.task.as_ref()) {
+            task.abort();
+        }
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -940,6 +944,40 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_stops_pump_while_tcp_dial_is_pending() {
+        let mut wire = fake_wire();
+        let dialer = Arc::new(FakeDialer {
+            conns: Mutex::new(VecDeque::from([wire.proxy_conn()])),
+            dial_count: AtomicUsize::new(0),
+        });
+        let adapter = WireGuardAdapter::new(test_config())
+            .expect("valid config")
+            .with_dialer(dialer);
+        let metadata = Metadata {
+            dst_ip: Some(Ipv4Addr::new(10, 0, 0, 3).into()),
+            dst_port: 80,
+            ..Metadata::default()
+        };
+        let dial = adapter.dial_tcp(&metadata);
+        tokio::pin!(dial);
+        // The front sees the first handshake, but never answers it.
+        tokio::select! {
+            result = &mut dial => panic!("dial completed before reset: {:?}", result.err()),
+            packet = wire.out_rx.recv() => assert!(packet.is_some()),
+        }
+
+        adapter.reset_sessions();
+
+        let result = tokio::time::timeout(Duration::from_millis(100), &mut dial)
+            .await
+            .expect("reset left the dial waiting on the old pump");
+        assert!(
+            matches!(result, Err(MeowError::Proxy(message)) if message == "wireguard: pump actor stopped")
+        );
+        wait_until(|| wire.close_called(), "front connection closure").await;
     }
 
     /// T-recover-1: front conn dies → pump exits on the terminal

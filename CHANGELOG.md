@@ -87,6 +87,10 @@ the canonical, in-repo source a release is cut from.
   result equals an empty list. A non-empty entry without a colon is still a
   hard error.
 
+- Resetting a WireGuard outbound stops its old pump even while a pending
+  TCP dial still holds the pump handle. The dial fails promptly and the
+  old endpoint is released.
+
 ## [0.30.0] - 2026-11-26
 
 ### Added
