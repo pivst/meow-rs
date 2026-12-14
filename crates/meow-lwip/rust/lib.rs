@@ -8,6 +8,7 @@ mod tcp_stream;
 mod udp;
 mod util;
 
+pub use core::egress_full_counts;
 pub use stack::NetStack;
 pub use tcp_listener::TcpListener;
 pub use tcp_stream::TcpStream;

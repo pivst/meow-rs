@@ -37,7 +37,6 @@ use std::{
 };
 
 use log::*;
-#[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use tokio::sync::{
     mpsc::{error::TryRecvError, Receiver, Sender, UnboundedReceiver, UnboundedSender},
@@ -161,22 +160,18 @@ pub(crate) struct OutputCtx {
 /// one-live-stack consumer contract.
 pub(crate) static OUTPUT_PTR: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(test)]
 static FULL_TCP: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
 static FULL_UDP: AtomicU64 = AtomicU64::new(0);
 
 /// IP frames discarded at the full egress queue (TCP, UDP). These totals
 /// span stack generations and never include a closed receiver.
-#[cfg(test)]
-fn egress_full_counts() -> (u64, u64) {
+pub fn egress_full_counts() -> (u64, u64) {
     (
         FULL_TCP.load(Ordering::Relaxed),
         FULL_UDP.load(Ordering::Relaxed),
     )
 }
 
-#[cfg(test)]
 fn count_egress_full(frame: &[u8]) {
     // lwIP emits plain IP or its own IPv6 fragment header here.
     let proto = match frame.first().map(|b| b >> 4) {
@@ -207,7 +202,6 @@ fn output(p: *mut pbuf) -> err_t {
         // Egress saturation drops the frame (IP is allowed to; TCP
         // retransmits) — blocking here would wedge the whole core.
         let _sent = ctx.egress_tx.try_send(buf);
-        #[cfg(test)]
         if let Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) = _sent {
             count_egress_full(&frame);
         }
