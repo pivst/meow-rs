@@ -794,7 +794,10 @@ enum Transport {
         address: std::net::Ipv4Addr,
         delay: Duration,
     },
-    System,
+    System {
+        servers: Option<Arc<[SocketAddr]>>,
+        sockets: Option<Arc<dyn SocketFactory>>,
+    },
     Udp {
         addr: SocketAddr,
     },
@@ -845,7 +848,7 @@ impl Transport {
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
             #[cfg(test)]
             Self::TimedA { .. } => unreachable!("synthetic upstream has no dial address"),
-            Self::System | Self::RCode { .. } => {
+            Self::System { .. } | Self::RCode { .. } => {
                 unreachable!("transport has no dial address")
             }
         }
@@ -858,7 +861,23 @@ impl DnsClient {
         // System exchanges share the UDP wire path, with no persistent
         // connection of their own.
         let mut client = Self::udp(SocketAddr::from(([0, 0, 0, 0], 0)));
-        client.transport = Transport::System;
+        client.transport = Transport::System {
+            servers: None,
+            sockets: None,
+        };
+        client
+    }
+
+    /// Pin this client to the DNS servers and socket factory of one network.
+    pub fn system_with_nameservers(
+        servers: Vec<SocketAddr>,
+        sockets: Option<Arc<dyn SocketFactory>>,
+    ) -> Self {
+        let mut client = Self::system();
+        client.transport = Transport::System {
+            servers: Some(servers.into()),
+            sockets,
+        };
         client
     }
 
@@ -1310,7 +1329,7 @@ impl DnsClient {
                 },
                 #[cfg(test)]
                 Transport::TimedA { .. } => "timed-a".to_owned(),
-                Transport::System => "system".to_owned(),
+                Transport::System { .. } => "system".to_owned(),
                 Transport::RCode { code } => format!("rcode:{code:?}"),
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { addr, sni, .. } => {
@@ -2267,16 +2286,21 @@ impl DnsClient {
         wire: &[u8],
         expected: &ExpectedResponse,
     ) -> Result<Message, ClientError> {
-        if matches!(self.transport, Transport::System) {
+        if let Transport::System { servers, sockets } = &self.transport {
             if self.proxy.is_some() {
                 return Err(ClientError::Protocol(
                     "system nameservers use the system network and cannot be proxied",
                 ));
             }
-            let servers = crate::system::nameservers().await;
+            let servers = match servers {
+                Some(servers) => Arc::clone(servers),
+                None => crate::system::nameservers().await,
+            };
+            let sockets = sockets.as_deref().unwrap_or_else(|| factory());
             let deadline = active_query_deadline()
                 .or_else(|| tokio::time::Instant::now().checked_add(self.timeout));
-            return exchange_system(&servers, wire, expected, deadline, self.timeout).await;
+            return exchange_system(&servers, sockets, wire, expected, deadline, self.timeout)
+                .await;
         }
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
@@ -2301,7 +2325,7 @@ impl DnsClient {
                 }
                 #[cfg(test)]
                 Transport::TimedA { .. } => unreachable!("synthetic upstream cannot be proxied"),
-                Transport::System | Transport::RCode { .. } => {
+                Transport::System { .. } | Transport::RCode { .. } => {
                     return Err(ClientError::Protocol(
                         "unexpected transport in proxied exchange",
                     ));
@@ -2334,9 +2358,9 @@ impl DnsClient {
                 ));
                 Ok(reply)
             }
-            Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
+            Transport::Udp { addr } => udp_exchange(factory(), *addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
-            Transport::System | Transport::RCode { .. } => Err(ClientError::Protocol(
+            Transport::System { .. } | Transport::RCode { .. } => Err(ClientError::Protocol(
                 "unexpected transport in single-server exchange",
             )),
             #[cfg(feature = "encrypted")]
@@ -2886,11 +2910,11 @@ fn family_set_from_ip_lookup(result: &IpLookupResult, source: String) -> FamilyS
 }
 
 async fn udp_exchange(
+    factory: &dyn SocketFactory,
     addr: SocketAddr,
     wire: &[u8],
     expected: &ExpectedResponse,
 ) -> Result<Message, ClientError> {
-    let factory = factory();
     // A loopback upstream (e.g. the resolver's own `dns.listen` socket,
     // which some subscriptions name in `proxy-server-nameserver`) must be
     // dialed from a loopback-bound socket, not the wildcard the factory
@@ -2942,6 +2966,7 @@ fn no_system_dns_servers() -> ClientError {
 
 async fn exchange_system(
     servers: &[SocketAddr],
+    sockets: &dyn SocketFactory,
     wire: &[u8],
     expected: &ExpectedResponse,
     deadline: Option<tokio::time::Instant>,
@@ -2951,13 +2976,13 @@ async fn exchange_system(
 
     match servers {
         [] => return Err(no_system_dns_servers()),
-        [addr] => return udp_exchange(*addr, wire, expected).await,
+        [addr] => return udp_exchange(sockets, *addr, wire, expected).await,
         _ => {}
     }
 
     let pending: FuturesUnordered<_> = servers
         .iter()
-        .map(|&addr| udp_exchange(addr, wire, expected))
+        .map(|&addr| udp_exchange(sockets, addr, wire, expected))
         .collect();
     return race_system_exchanges(pending, deadline, timeout).await;
 }
@@ -4181,9 +4206,16 @@ mod tests {
         let wire = request.to_bytes().unwrap();
         let expected = ExpectedResponse { id, query };
 
-        let reply = exchange_system(&servers, &wire, &expected, None, Duration::from_secs(5))
-            .await
-            .expect("an upstream error reply remains a valid DNS response");
+        let reply = exchange_system(
+            &servers,
+            factory(),
+            &wire,
+            &expected,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("an upstream error reply remains a valid DNS response");
         assert!(matches!(
             reply.metadata.response_code,
             ResponseCode::Refused | ResponseCode::ServFail

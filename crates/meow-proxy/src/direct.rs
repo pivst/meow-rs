@@ -200,6 +200,12 @@ impl DirectAdapter {
         resolver: &Resolver,
         metadata: &Metadata,
     ) -> Result<Vec<SocketAddr>> {
+        let resolver =
+            if metadata.is_internal() || meow_common::socket_protect::in_dns_via_proxy_dial() {
+                resolver.infrastructure_resolver().unwrap_or(resolver)
+            } else {
+                resolver
+            };
         match resolver.resolve_ips(&metadata.host).await {
             Ok(Some(ips)) if !ips.is_empty() => apply_ip_version(
                 ips.into_iter()
@@ -846,6 +852,41 @@ mod tests {
                 .unwrap(),
             vec![SocketAddr::new(main_ip, 443)]
         );
+    }
+
+    #[tokio::test]
+    async fn direct_resolver_keeps_infrastructure_on_the_base_resolver() {
+        let profile_ip = "192.0.2.7".parse().unwrap();
+        let host_ip = "192.0.2.8".parse().unwrap();
+        let mut main = hosts_only_resolver("upstream.test", host_ip);
+        let mut direct = hosts_only_resolver("upstream.test", host_ip);
+        let profile = Arc::new(hosts_only_resolver("upstream.test", profile_ip));
+        main.set_infrastructure_resolver(Arc::clone(&profile));
+        direct.set_infrastructure_resolver(profile);
+        main.set_direct_resolver(Arc::new(direct));
+        let adapter = DirectAdapter::new().with_resolver(Arc::new(main));
+        let mut metadata = Metadata {
+            host: "upstream.test".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            adapter.resolve_targets(&metadata).await.unwrap(),
+            [SocketAddr::new(host_ip, 443)]
+        );
+        metadata.internal = true;
+        assert_eq!(
+            adapter.resolve_targets(&metadata).await.unwrap(),
+            [SocketAddr::new(profile_ip, 443)]
+        );
+        metadata.internal = false;
+        let targets = meow_common::socket_protect::dns_via_proxy_dial_scope(
+            adapter.resolve_targets(&metadata),
+        )
+        .await
+        .unwrap();
+        assert_eq!(targets, [SocketAddr::new(profile_ip, 443)]);
     }
 
     #[tokio::test]

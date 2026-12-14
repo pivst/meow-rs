@@ -450,6 +450,7 @@ pub struct Resolver {
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
+    infrastructure: Option<Arc<Resolver>>,
 }
 
 impl Resolver {
@@ -1122,7 +1123,16 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            infrastructure: None,
         }
+    }
+
+    /// Build a resolver with one host-supplied upstream and an independent
+    /// cache. Hosts can publish a fresh resolver when the network changes.
+    pub fn with_nameserver(client: Arc<DnsClient>, mode: DnsMode, ipv6: bool) -> Self {
+        let mut resolver = Self::new(Vec::new(), Vec::new(), mode, DomainTrie::new(), false, ipv6);
+        resolver.main.push(client);
+        resolver
     }
 
     /// Build one UDP `DnsClient` per address. Used by the simple `new()`
@@ -1424,6 +1434,7 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            infrastructure: None,
         })
     }
 
@@ -3006,6 +3017,17 @@ impl Resolver {
     /// resolves through this resolver.
     pub fn direct_resolver(&self) -> Option<&Arc<Resolver>> {
         self.direct.as_ref()
+    }
+
+    /// Keep the normal resolver for infrastructure when a host installs a
+    /// different upstream for application DNS and destination lookups.
+    pub fn set_infrastructure_resolver(&mut self, resolver: Arc<Resolver>) {
+        self.infrastructure = Some(resolver);
+    }
+
+    /// The normal resolver retained by a host-supplied resolver generation.
+    pub fn infrastructure_resolver(&self) -> Option<&Resolver> {
+        self.infrastructure.as_deref()
     }
 
     pub fn mode(&self) -> DnsMode {
