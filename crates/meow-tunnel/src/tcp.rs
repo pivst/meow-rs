@@ -1,5 +1,6 @@
 use crate::relay::{
-    proxy_conn_tcp_view, proxy_conn_write_bytes_view, RelayOptions, RELAY_BUF_SIZE,
+    proxy_conn_bulk_size_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, RelayOptions,
+    RELAY_BUF_SIZE,
 };
 use crate::statistics::Statistics;
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
@@ -356,7 +357,7 @@ pub async fn handle_tcp(
     mut metadata: Metadata,
 ) {
     let prefix = crate::sniff::sniff_unnamed(tunnel, &mut conn, &mut metadata).await;
-    route_inbound_tcp(tunnel, &mut conn, metadata, &prefix).await;
+    route_inbound_tcp_conn(tunnel, conn, metadata, &prefix).await;
 }
 
 /// [`handle_tcp`] for an inbound that hands over a concrete netstack stream
@@ -441,13 +442,13 @@ pub async fn handle_tcp_socket(
 /// the connection's [`ConnNotes`] scope, so the resolver and adapters note
 /// into it too.
 ///
-/// A bare `TcpStream` inbound relayed to a DIRECT remote is spliced in the
-/// kernel on Linux and Android (see [`RelayOptions::with_tcp_views`]).
-///
-/// [`RelayOptions::with_tcp_views`]: crate::RelayOptions::with_tcp_views
+/// A bare `TcpStream` inbound relayed to a socket-backed remote (DIRECT, or a
+/// plain-TCP framed proxy once its preface completes) upgrades to kernel splice
+/// on Linux and Android (see [`crate::relay::relay_owned_tcp_conn`]).
 enum InboundStream<'a, C> {
     Borrowed(&'a mut C),
     OwnedTcp(tokio::net::TcpStream),
+    OwnedConn(Box<dyn ProxyConn>),
 }
 
 #[doc(hidden)]
@@ -487,6 +488,26 @@ pub async fn route_inbound_tcp_owned(
     .await;
 }
 
+#[doc(hidden)]
+pub async fn route_inbound_tcp_conn(
+    inner: &TunnelInner,
+    conn: Box<dyn ProxyConn>,
+    metadata: Metadata,
+    prefix: &[u8],
+) {
+    let notes = inner.connection_notes();
+    ConnNotes::scope(
+        notes,
+        route_inbound_tcp_scoped(
+            inner,
+            InboundStream::<tokio::net::TcpStream>::OwnedConn(conn),
+            metadata,
+            prefix,
+        ),
+    )
+    .await;
+}
+
 /// The inbound's socket when the listener hands over a bare `TcpStream`.
 fn inbound_tcp_view<C: std::any::Any>(conn: &C) -> Option<&tokio::net::TcpStream> {
     (conn as &dyn std::any::Any).downcast_ref()
@@ -503,6 +524,12 @@ fn inbound_write_bytes_view<C: 'static>(conn: &mut C) -> Option<&mut dyn WriteBy
     (conn as &mut dyn std::any::Any)
         .downcast_mut::<Box<dyn ProxyConn>>()
         .and_then(|c| c.write_bytes())
+}
+
+fn inbound_bulk_size_view<C: 'static>(conn: &C) -> Option<usize> {
+    (conn as &dyn std::any::Any)
+        .downcast_ref::<Box<dyn ProxyConn>>()
+        .and_then(ProxyConn::preferred_bulk_write_size)
 }
 
 async fn route_inbound_tcp_scoped<C>(
@@ -602,8 +629,6 @@ async fn route_inbound_tcp_scoped<C>(
             match dial {
                 Ok(mut remote) => {
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
-                    let up = Arc::clone(guard.counters());
-                    let dn = Arc::clone(guard.counters());
                     // Re-emit any bytes the listener already read past the handshake
                     // (e.g. pipelined TLS ClientHello after a CONNECT 200). Counted
                     // as upload so the connection stats stay accurate. A failure
@@ -611,7 +636,8 @@ async fn route_inbound_tcp_scoped<C>(
                     // must be visible at `warn` — the pre-refactor code propagated
                     // it to the caller instead of swallowing it at `debug`
                     // (review M9).
-                    if !prefix.is_empty() {
+                    let pending_remote_flush = !prefix.is_empty();
+                    if pending_remote_flush {
                         if let Err(e) = remote.write_all(prefix).await {
                             warn!(
                                 "{} {} prefix write error: {}",
@@ -622,20 +648,20 @@ async fn route_inbound_tcp_scoped<C>(
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
                             return;
                         }
-                        inner
-                            .stats
-                            .record_upload(&up, prefix.len() as meow_common::atomic::Int);
+                        inner.stats.record_upload(
+                            guard.counters(),
+                            prefix.len() as meow_common::atomic::Int,
+                        );
                     }
                     let relay_res = match conn {
-                        InboundStream::OwnedTcp(inbound_tcp) if remote.has_owned_tcp_stream() => {
-                            let outbound_tcp = *remote
-                                .into_tcp_stream()
-                                .expect("has_owned_tcp_stream checked");
+                        InboundStream::OwnedTcp(inbound_tcp) => {
+                            let up = Arc::clone(guard.counters());
+                            let dn = Arc::clone(guard.counters());
                             let stats_up = Arc::clone(&inner.stats);
                             let stats_dn = Arc::clone(&inner.stats);
-                            crate::relay::relay_owned_tcp(
+                            crate::relay::relay_owned_tcp_conn_with_flush(
                                 inbound_tcp,
-                                outbound_tcp,
+                                remote,
                                 &mut buf_up,
                                 &mut buf_dn,
                                 move |n| {
@@ -645,49 +671,55 @@ async fn route_inbound_tcp_scoped<C>(
                                     stats_dn.record_download(&dn, n as meow_common::atomic::Int);
                                 },
                                 inner.tcp_idle_timeout(),
+                                pending_remote_flush,
                             )
                             .await
                         }
-                        InboundStream::OwnedTcp(mut inbound_tcp) => {
-                            RelayOptions::new()
-                                .with_tcp_views(crate::relay::tcp_view, proxy_conn_tcp_view)
-                                .with_write_bytes_views(
-                                    crate::relay::no_write_bytes_view,
-                                    proxy_conn_write_bytes_view,
-                                )
-                                .with_callbacks(
-                                    |n| {
-                                        inner
-                                            .stats
-                                            .record_upload(&up, n as meow_common::atomic::Int);
-                                    },
-                                    |n| {
-                                        inner
-                                            .stats
-                                            .record_download(&dn, n as meow_common::atomic::Int);
-                                    },
-                                )
-                                .with_idle_timeout(inner.tcp_idle_timeout())
-                                .run(&mut inbound_tcp, &mut *remote, &mut buf_up, &mut buf_dn)
-                                .await
+                        InboundStream::OwnedConn(inbound_conn) => {
+                            let up = Arc::clone(guard.counters());
+                            let dn = Arc::clone(guard.counters());
+                            let stats_up = Arc::clone(&inner.stats);
+                            let stats_dn = Arc::clone(&inner.stats);
+                            crate::relay::relay_owned_conn_with_flush(
+                                inbound_conn,
+                                remote,
+                                &mut buf_up,
+                                &mut buf_dn,
+                                move |n| {
+                                    stats_up.record_upload(&up, n as meow_common::atomic::Int);
+                                },
+                                move |n| {
+                                    stats_dn.record_download(&dn, n as meow_common::atomic::Int);
+                                },
+                                inner.tcp_idle_timeout(),
+                                pending_remote_flush,
+                            )
+                            .await
                         }
                         InboundStream::Borrowed(inbound_conn) => {
+                            let counters = guard.counters();
                             RelayOptions::new()
                                 .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
                                 .with_write_bytes_views(
                                     inbound_write_bytes_view,
                                     proxy_conn_write_bytes_view,
                                 )
+                                .with_bulk_size_views(
+                                    inbound_bulk_size_view,
+                                    proxy_conn_bulk_size_view,
+                                )
+                                .with_pending_a_to_b_flush(pending_remote_flush)
                                 .with_callbacks(
                                     |n| {
                                         inner
                                             .stats
-                                            .record_upload(&up, n as meow_common::atomic::Int);
+                                            .record_upload(counters, n as meow_common::atomic::Int);
                                     },
                                     |n| {
-                                        inner
-                                            .stats
-                                            .record_download(&dn, n as meow_common::atomic::Int);
+                                        inner.stats.record_download(
+                                            counters,
+                                            n as meow_common::atomic::Int,
+                                        );
                                     },
                                 )
                                 .with_idle_timeout(inner.tcp_idle_timeout())
