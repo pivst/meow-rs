@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reuse the matching TIME_WAIT slot for a fresh SYN without evicting another TCP flow under pool pressure (#1200).
+
 ## [0.32.0] - 2026-12-17
 
 ### Added
