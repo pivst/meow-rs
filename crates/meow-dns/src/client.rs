@@ -278,6 +278,10 @@ pub fn set_socket_factory(factory: Arc<dyn SocketFactory>) -> Result<(), Arc<dyn
     SOCKET_FACTORY.set(factory)
 }
 
+pub(crate) fn has_custom_socket_factory() -> bool {
+    SOCKET_FACTORY.get().is_some()
+}
+
 fn factory() -> &'static dyn SocketFactory {
     match SOCKET_FACTORY.get() {
         Some(f) => f.as_ref(),
@@ -392,6 +396,7 @@ pub struct DnsClient {
     /// semantics). `None` means the transport's `SocketAddr` is the dial
     /// target. See [`Resolver::build_single_resolver_with_proxy`].
     proxy_target: Option<(Arc<str>, u16)>,
+    domain_udp: bool,
     /// Extra CA roots (DER) for the DoT/DoH TLS handshake — empty in
     /// production; test code injects a self-signed chain here instead of
     /// disabling verification. See [`Self::with_tls_additional_roots`].
@@ -896,6 +901,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            domain_udp: false,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -922,6 +928,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            domain_udp: false,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -948,6 +955,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            domain_udp: false,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -978,6 +986,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            domain_udp: false,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -1011,6 +1020,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            domain_udp: false,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -1109,6 +1119,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            domain_udp: false,
             tls_extra_roots: Vec::new(),
             label: None,
             tcp_pool: Pool::new(TCP_POOL_CAPACITY, TCP_POOL_IDLE_TIMEOUT),
@@ -1179,6 +1190,11 @@ impl DnsClient {
         self
     }
 
+    pub fn with_domain_udp(mut self, allow: bool) -> Self {
+        self.domain_udp = allow;
+        self
+    }
+
     /// Trust `der`-encoded CA certificates *in addition to* the webpki
     /// roots for the DoT/DoH handshake — test hook so in-process TLS
     /// upstreams can present a self-signed chain without disabling
@@ -1188,15 +1204,11 @@ impl DnsClient {
     /// still shipped the widening hook in release binaries, where nothing
     /// may extend the DoT/DoH trust set (r15 review M2). Integration
     /// tests call it under `debug_assertions`; release strips it.
-    #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub fn with_tls_additional_roots(mut self, der: Vec<u8>) -> Self {
         #[cfg(feature = "quic-dns")]
         {
-            // The QUIC handshake uses the same trust set, so a test upstream
-            // that presents a self-signed chain is reachable over DoQ/DoH3
-            // too. Adding a root retires the live connection (it was
-            // verified against the old store).
             if let Some(quic) = self.quic.as_ref() {
                 quic.add_extra_root(der.clone());
             }
@@ -1204,7 +1216,10 @@ impl DnsClient {
                 h1.tls_extra_roots.push(der.clone());
             }
         }
+        #[cfg(feature = "encrypted")]
         self.tls_extra_roots.push(der);
+        #[cfg(not(feature = "encrypted"))]
+        let _ = (&mut self, der);
         self
     }
 
@@ -2312,8 +2327,9 @@ impl DnsClient {
                 // domain as its write target, which adapters without a domain
                 // UDP form (TrustTunnel, VLESS-mux, WireGuard) reject — those
                 // entries used TCP framing before, and keep it here.
-                let domain_safe =
-                    self.proxy_target.is_none() || proxy.name() == crate::RESPECT_RULES_PROXY;
+                let domain_safe = self.proxy_target.is_none()
+                    || self.domain_udp
+                    || proxy.name() == crate::RESPECT_RULES_PROXY;
                 if proxy.support_udp() && domain_safe {
                     return proxy_udp_exchange(self, proxy, *addr, wire, expected).await;
                 }
@@ -2610,9 +2626,15 @@ async fn proxy_udp_exchange(
             .map_err(|e| e.into_io_error("dns-via-proxy UDP dial"))?,
     );
     let advisory_peer = SocketAddr::from(([0, 0, 0, 0], dst_port));
+    let attested_peer = expected_peer.or_else(|| {
+        packet
+            .0
+            .local_udp_destination(advisory_peer)
+            .filter(|actual| !actual.ip().to_canonical().is_unspecified())
+    });
     let written = packet
         .0
-        .write_packet(wire, expected_peer.as_ref().unwrap_or(&advisory_peer))
+        .write_packet(wire, attested_peer.as_ref().unwrap_or(&advisory_peer))
         .await
         .map_err(|e| e.into_io_error("dns-via-proxy UDP send"))?;
     if written != wire.len() {
@@ -2632,11 +2654,7 @@ async fn proxy_udp_exchange(
             .read_packet(&mut buf)
             .await
             .map_err(|e| e.into_io_error("dns-via-proxy UDP receive"))?;
-        // Bound transports may report an unspecified source by contract.
-        // For per-packet transports verify both address and port, accepting
-        // equivalent IPv4-mapped IPv6 representations. A hostname upstream has
-        // no literal to verify against — its write target owns the peer.
-        if let Some(expected) = expected_peer {
+        if let Some(expected) = attested_peer {
             if !peer.ip().to_canonical().is_unspecified()
                 && (peer.ip().to_canonical() != expected.ip().to_canonical()
                     || peer.port() != expected.port())

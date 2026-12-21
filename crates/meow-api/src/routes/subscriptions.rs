@@ -13,6 +13,8 @@ pub(super) struct SubscriptionInfo {
     interval: Option<u64>,
     last_updated: Option<i64>,
     proxy: Option<String>,
+    #[serde(rename = "prepend-rules")]
+    prepend_rules: bool,
     proxy_count: usize,
     group_count: usize,
     rule_count: usize,
@@ -31,6 +33,7 @@ pub(super) async fn get_subscriptions(
             interval: s.interval,
             last_updated: s.last_updated,
             proxy: s.proxy.clone(),
+            prepend_rules: s.prepend_rules.unwrap_or(true),
             // Per-subscription contribution counts (issue #640) — the
             // entries this subscription last applied, not merged section
             // totals (those are identical on every row and in the
@@ -49,6 +52,8 @@ pub(super) struct AddSubscriptionRequest {
     url: String,
     interval: Option<u64>,
     proxy: Option<String>,
+    #[serde(default, rename = "prepend-rules", alias = "prepend_rules")]
+    prepend_rules: Option<bool>,
 }
 
 pub(super) async fn add_subscription(
@@ -112,6 +117,7 @@ pub(super) async fn add_subscription(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            prepend_rules: body.prepend_rules,
             applied_proxies: Vec::new(),
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),
@@ -552,12 +558,43 @@ pub(super) async fn update_rule_at_index(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Placement for `POST /rules/append`. Omitted defaults to `Bottom` so legacy
+/// callers keep unchanged append semantics; the built-in UI defaults to
+/// `BeforeMatch` so new rules land ahead of a terminal `MATCH,...` catch-all.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum RuleInsertPosition {
+    Top,
+    BeforeMatch,
+    #[default]
+    Bottom,
+}
+
 #[derive(Deserialize)]
 pub(super) struct AppendRuleRequest {
     rule: String,
+    #[serde(default)]
+    position: RuleInsertPosition,
 }
 
-/// `POST /rules/append` (meow): add one line after the config's rules.
+fn is_match_rule_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let Some((head, _)) = trimmed.split_once(',') else {
+        return false;
+    };
+    let head = head.trim();
+    head.eq_ignore_ascii_case("MATCH")
+        || matches!(
+            meow_common::RuleType::from_mihomo_name(head),
+            Some(meow_common::RuleType::Match)
+        )
+}
+
+/// `POST /rules/append` (meow): add one line to the config's rules at the
+/// requested [`RuleInsertPosition`] (default `bottom`).
 pub(super) async fn append_rule(
     State(state): State<Arc<AppState>>,
     Json(body): Json<AppendRuleRequest>,
@@ -580,7 +617,17 @@ pub(super) async fn append_rule(
             }
         }
         let prior_rules = raw.rules.clone().unwrap_or_default();
-        raw.rules.get_or_insert_with(Vec::new).push(body.rule);
+        let rules = raw.rules.get_or_insert_with(Vec::new);
+        match body.position {
+            RuleInsertPosition::Top => rules.insert(0, body.rule),
+            RuleInsertPosition::BeforeMatch => {
+                match rules.iter().position(|r| is_match_rule_line(r)) {
+                    Some(idx) => rules.insert(idx, body.rule),
+                    None => rules.push(body.rule),
+                }
+            }
+            RuleInsertPosition::Bottom => rules.push(body.rule),
+        }
         meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };

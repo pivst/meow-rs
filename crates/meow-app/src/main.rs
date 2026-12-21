@@ -1221,9 +1221,9 @@ async fn run(
     // Android installed it unconditionally before proxy-server resolution
     // moved cross-platform; gating it on `dns.enable` there would resurrect
     // that loop for `dns.enable: false` configs (the very case
-    // `socket_protect::resolve_addrs` warns about). The stub upstream is a
-    // worse resolver than the OS one, but a reachable one beats a lookup that
-    // deadlocks against the tunnel carrying it.
+    // `socket_protect::resolve_addrs` warns about). With `dns.enable: false`,
+    // `config.dns.resolver` is `Resolver::new_system`, which queries platform
+    // nameservers over protected sockets instead of a hardcoded public IP.
     const VPN_PLATFORM: bool = cfg!(any(target_os = "android", target_os = "ios"));
     if config.dns.enabled || VPN_PLATFORM {
         meow_common::set_host_resolver(Arc::new(
@@ -1238,7 +1238,10 @@ async fn run(
 
     // Share the DNS config's resolver slot so runtime `set_resolver` swaps
     // reach the map's DIRECT adapters built from this slot (issue #514).
-    let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    let tunnel = Tunnel::new_with_policy(
+        Arc::clone(&config.dns.resolver_slot),
+        config.direct_policy.clone(),
+    );
     // The config-scoped `profile.store-selected` persistence owner — every
     // rebuild lane (API PUT, subscription/geodata republish) attaches
     // through it so groups share the startup store and enable epoch.
@@ -1543,7 +1546,8 @@ async fn run(
                     let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_auth(Arc::clone(&auth))
-                        .with_lan_acl(Arc::clone(&config.listeners.lan_acl))
+                        .with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot))
+                        .with_client_acl(nl.client_acl.clone())
                         .with_max_connections(nl.max_connections)
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
                         .with_route_override(nl.route_override.clone())
@@ -1602,7 +1606,8 @@ async fn run(
                         .with_udp(*udp, std::time::Duration::from_secs(*udp_timeout))
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
                         .with_transparent(*transparent)
-                        .with_route_override(nl.route_override.clone());
+                        .with_route_override(nl.route_override.clone())
+                        .with_client_acl(nl.client_acl.clone());
                     // Firewall rules and the UDP TPROXY socket are fallible
                     // setup — run them eagerly so a failure can't drop the
                     // bound TCP socket inside a detached task (issue #641).
@@ -1667,6 +1672,7 @@ async fn run(
                             .with_max_connections(nl.max_connections)
                             .with_tcp_keepalive(config.listeners.tcp_keepalive)
                             .with_route_override(nl.route_override.clone())
+                            .with_client_acl(nl.client_acl.clone())
                             // The UDP relay socket binds inside the
                             // listener — the TCP listen socket's mark
                             // can't reach it.
@@ -1744,7 +1750,8 @@ async fn run(
                     let listener = WireGuardListener::new(tunnel.clone(), spec, nl.name.clone())
                         .with_max_connections(nl.max_connections)
                         .with_sniffer(Arc::clone(&sniffer_runtime))
-                        .with_route_override(nl.route_override.clone());
+                        .with_route_override(nl.route_override.clone())
+                        .with_client_acl(nl.client_acl.clone());
                     match listener.spawn(socket) {
                         Ok(guard) => {
                             tokio::spawn(async move {
@@ -1783,7 +1790,8 @@ async fn run(
                         Ok(l) => std::sync::Arc::new(
                             l.with_max_connections(nl.max_connections)
                                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                                .with_route_override(nl.route_override.clone()),
+                                .with_route_override(nl.route_override.clone())
+                                .with_client_acl(nl.client_acl.clone()),
                         ),
                         Err(e) => {
                             listener_failed(&nl.name, &format!("invalid anytls config: {e}"));
@@ -1875,7 +1883,8 @@ async fn run(
                         Ok(l) => std::sync::Arc::new(
                             l.with_max_connections(nl.max_connections)
                                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                                .with_route_override(nl.route_override.clone()),
+                                .with_route_override(nl.route_override.clone())
+                                .with_client_acl(nl.client_acl.clone()),
                         ),
                         Err(e) => {
                             listener_failed(&nl.name, &format!("invalid vless config: {e}"));
@@ -1985,10 +1994,26 @@ async fn run(
                     not(any(target_os = "ios", target_os = "android"))
                 ))]
                 {
-                    if let Err(e) =
-                        meow_config::external_ui::download_external_ui(url, &download_dir).await
-                    {
-                        warn!("failed to download external-ui from {url}: {e:#}");
+                    match meow_api::external_ui::resolve_download_proxy(&tunnel, url).await {
+                        Ok(routed) => {
+                            let (proxy, _route) = match routed {
+                                Some((p, r)) => (Some(p), Some(r)),
+                                None => (None, None),
+                            };
+                            if let Err(e) =
+                                meow_config::external_ui::download_external_ui_with_proxy(
+                                    url,
+                                    &download_dir,
+                                    proxy.as_ref(),
+                                )
+                                .await
+                            {
+                                warn!("failed to download external-ui from {url}: {e:#}");
+                            }
+                        }
+                        Err(e) => {
+                            warn!("failed to route external-ui download from {url}: {e:#}");
+                        }
                     }
                 }
                 #[cfg(not(all(
@@ -2026,6 +2051,7 @@ async fn run(
                 let supervisor = Arc::clone(&ntp_supervisor);
                 Arc::new(move |cfg| supervisor.reconcile(cfg)) as meow_api::routes::NtpReconcile
             }),
+            Arc::clone(&config.listeners.lan_acl_slot),
         ));
         // Every configured endpoint attempts its own bind: the plain TCP
         // controller stays startup-fatal (issue #641), while the TLS/unix/
