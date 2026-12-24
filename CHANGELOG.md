@@ -8,6 +8,41 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.33.3] - 2026-12-23
+
+This release ships the prebuilt GitHub Release binaries and OpenWrt `.ipk`/`.apk` packages covering all `0.33.2` engine and security updates (`maxminddb` `0.31.0` for `RUSTSEC-2026-0712`, WireGuard outbound sleep/resume & DDNS endpoint recovery `#1230`, AnyTLS late `SYNACK` log downgrade `#1226`, health-check dead-member log deduplication `#1225`, and TProxy/HTTP/UDP dial-error outbound context `#1224`), whose `v0.33.2` GitHub Release artifact assembly was skipped due to the Alpine CDN `apk-tools-static` rotation fixed below.
+
+### Fixed
+
+- **Eliminate rolling-CDN 404 failures in OpenWrt `.apk` (`apk-tools` v3) release and CI packaging:** Replaced the hardcoded per-revision `apk-tools-static` filename pin in `openwrt/install-apk-tools.sh` (which broke GitHub Release binary/package assembly for `v0.33.2` when Alpine `v3.24` rotated `3.0.12-r0` off its CDN) with dynamic resolution via `APKINDEX.tar.gz` backed by end-to-end RSA signature, control-stream checksum, and `.PKGINFO` `datahash` verification against pinned official Alpine `x86_64` and `aarch64` signing keys across redundant mirrors, and widened `offline_config_test` subprocess completion headroom for `llvm-cov` parallel cold starts (#1234).
+
+## [0.33.2] - 2026-12-23
+
+### Security
+
+- **Upgrade `maxminddb` from `0.27.3` to `0.31.0` (`RUSTSEC-2026-0712` / `GHSA-hj94-g986-h9r7`):** Bounds decoded value counts and string/byte expansion when parsing GeoIP / GeoLite2-ASN `.mmdb` databases so a crafted database with cyclic or amplification pointer graphs fails closed with `MaxMindDbError::ResourceLimit` instead of exhausting CPU or memory during `CountryIndex` / `AsnIndex` builds or `fallback-filter.geoip` lookups.
+
+### Fixed
+
+- **Recover WireGuard outbound endpoints automatically after sleep/resume, interface migration, or DDNS rotation:** Connected `BridgedEndpoint` sockets now terminate their TX/RX bridge on local route/interface/socket-death send errors (`ENETDOWN`, `ENETUNREACH`, `EHOSTUNREACH`, `EHOSTDOWN`, `EADDRNOTAVAIL`, `ENETRESET`, `ENOTCONN`, `EPIPE`, `EBADF`, `ENXIO`, and Windows `WSA*` equivalents) while keeping unconnected server listeners and per-datagram `EMSGSIZE`/`ENOBUFS`/ICMP/`PermissionDenied` errors non-terminal; `WgPump` now exits cleanly on `ConnectionExpired` and after three consecutive unanswered `REKEY_TIMEOUT` handshake retries (tracked across both timer and packet-pressure resends) before servicing parked wake-up mailbox requests so `ensure_pump()` re-resolves `server` and binds a fresh UDP socket on the active interface; and `WireGuardCore` transparently respawns once when a reused pre-sleep pump stops before answering a concurrent wake-up dial or UDP bind (#1230).
+- **Downgrade late AnyTLS `SYNACK` logs for locally closed client streams from `WARN` to `DEBUG`:** Client `Command::SynAck` frames arriving after a locally opened stream (`1 <= stream_id < next_id`) was already closed and evicted (such as after a health-check probe timeout) now log `[Session] Received late SYNACK for closed stream <id>` at `DEBUG` instead of `WARN`, while keeping `WARN` for invalid or unallocated stream IDs (`0` or `>= next_id`) and preserving `syn_watchdog` disarming (#1226).
+- **Deduplicate and downgrade repeated `WARN` logs for persistently dead health-check members:** Demoted per-probe `url_test` and `check_chain` failure logs from `WARN` to `DEBUG`, propagated probe failure reasons through `SweptMember::error`, and tracked per-group member liveness transitions in `run_health_check_loop` so a dead member logs `WARN` (`health-check: <group> / <member> is dead (<reason>)`) once on transition to dead, `DEBUG` on consecutive dead ticks (including across `proxy-provider` node rebuilds), and `INFO` (`health-check: <group> / <member> recovered (<delay>ms)`) upon recovery (#1225).
+- **Target and outbound/picked-member context in TProxy, plain-HTTP, and UDP dial-error warnings:** Unified the remaining `WARN`-level outbound dial-error logs across `handle_tproxy_flow` (`TProxy <dst> dial error using <outbound / group → member>: <err>`), plain-HTTP `handle_http` (`HTTP <dst> dial error using <outbound / group → member>: <err>`, using post-pipeline `metadata.remote_address()`), and `handle_udp` (`UDP dial error for <src> -> <dst> using <outbound / group → member>: <err>`) via `watch_dial_pick` and `meow_tunnel::DialVia`, matching `route_inbound_tcp` under `log-level: warn` (#1224).
+
+## [0.33.1] - 2026-12-21
+
+### Added
+
+- **AnyTLS outbound session-pool configuration, upstream-aligned defaults, and lazy idle reaper:** `type: anytls` outbounds now parse, validate, and honor `idle-session-check-interval` (default `30`s, `0` → `30`s), `idle-session-timeout` (default `30`s, `0` → `30`s), `min-idle-session` (default `0`), and `disable-reuse` (default `false`); `SessionPoolConfig::default()` now matches upstream `anytls-go` / mihomo (`idle_timeout = 30s`, `min_idle_sessions = 0`, preventing 60-second `url-test` delay sawtooth oscillation and permanent idle socket retention); the pool cleanup timer now spawns lazily only while sessions sit in `idle` (eliminating per-node background timer tasks on standby provider nodes and `disable-reuse: true` outbounds, and removing the Tokio reactor requirement during adapter construction); and client heartbeat liveness deadlines are decoupled from `idle_timeout` so `idle-session-timeout <= idle-session-check-interval` never falsely closes active streams (#1217).
+
+### Changed
+
+- **Headless CLI defaults `logbook` and `traffic-ledger` to disabled when no `external-controller` is configured:** When `logbook.enable` or `traffic-ledger.enable` is omitted in the standalone `meow` CLI, each store now defaults independently to `true` only when at least one servable `external-controller*` endpoint is configured at startup (via YAML or `--ext-ctl*`, accounting for platform gates and `api-tls`) and `false` when running headless, preventing unintended 62-day multi-user destination logging, read-only filesystem startup warnings under hardened `systemd` units, and idle SQLite writer / app-lookup threads on headless server nodes while preserving explicit `enable: true|false` overrides and library / mobile FFI embedder defaults (#1218).
+
+### Fixed
+
+- **WireGuard session-expiry timer log levels:** Downgraded passive 540-second idle session key expiry (`CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)`) in `meow-wireguard` from `ERROR` to `DEBUG` so idle or disconnected inbound peers no longer emit false-positive error logs under `log-level: warn` or `log-level: error`, and downgraded unanswered 90-second handshake retry exhaustion (`CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)`) from `ERROR` to `WARN` to match `HANDSHAKE(REKEY_TIMEOUT)` (#1219).
+
 ## [0.33.0] - 2026-12-21
 
 ### Added
