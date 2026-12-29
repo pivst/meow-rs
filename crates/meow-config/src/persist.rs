@@ -142,6 +142,9 @@ pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig)
         proxy_groups,
         proxy_providers,
         rules,
+        module,
+        script,
+        mitm,
         rule_providers,
         sub_rules,
         subscriptions,
@@ -152,6 +155,7 @@ pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig)
         routing_mark,
         interface_name,
         unified_delay,
+        health_check_lazy,
         global_client_fingerprint,
         global_ua,
         tcp_connect_timeout,
@@ -227,6 +231,9 @@ pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig)
         proxy_groups,
         proxy_providers,
         rules,
+        module,
+        script,
+        mitm,
         rule_providers,
         sub_rules,
         subscriptions,
@@ -237,6 +244,7 @@ pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig)
         routing_mark,
         interface_name,
         unified_delay,
+        health_check_lazy,
         global_client_fingerprint,
         global_ua,
         tcp_connect_timeout,
@@ -315,10 +323,12 @@ pub async fn persist_raw_config_async(
             .map(|t| ((*t.memory_base).clone(), t.last_disk_sha256))
     };
 
+    let mut expected = None;
     let (to_write, matches_live) = if let Some((memory_base, last_disk_sha256)) = prior {
         match tokio::fs::read(path).await {
             Ok(bytes) => {
                 let disk_hash = sha256_bytes(&bytes);
+                expected = Some(disk_hash);
                 if last_disk_sha256 == Some(disk_hash) {
                     (Cow::Borrowed(live), true)
                 } else {
@@ -338,7 +348,7 @@ pub async fn persist_raw_config_async(
 
     let yaml = serde_saphyr::to_string_with_options(to_write.as_ref(), crate::yaml_ser_options())?;
     let written_hash = matches_live.then(|| sha256_bytes(yaml.as_bytes()));
-    crate::private_file::save_config_async(Path::new(path), yaml).await?;
+    crate::private_file::save_config_async(Path::new(path), yaml, expected).await?;
 
     *baseline.state.lock() = Some(TrackedBaseline {
         memory_base: Box::new(live.clone()),

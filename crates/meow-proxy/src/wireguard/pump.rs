@@ -43,8 +43,9 @@ use meow_wgstack::outbound::{OutboundConfig, OutboundStack};
 #[cfg(test)]
 use meow_wgstack::outbound::{TCP_ORPHAN_GRACE, UDP_SOCKET_PACKETS, UDP_WRITE_QUEUE};
 use meow_wgstack::{
-    reset_scratch, ChannelDevice, DropStats, Endpoint, CHAINED_TCP_SOCK_BUF, TCP_READ_QUEUE,
-    TCP_SOCKET_BUF, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
+    reset_scratch, ChannelDevice, DropStats, Endpoint, HighResTimer, TcpTxPacerConfig,
+    CHAINED_TCP_SOCK_BUF, TCP_READ_QUEUE, TCP_SOCKET_BUF, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL,
+    WIRE_DRAIN_BUDGET,
 };
 #[cfg(test)]
 use meow_wgstack::{StreamEvent, TCP_WRITE_QUEUE};
@@ -60,7 +61,7 @@ use smoltcp::wire::{HardwareAddress, IpCidr};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use super::config::WireGuardConfig;
 
@@ -144,6 +145,39 @@ const TCP_CONNECT_LIMIT: Duration = Duration::from_secs(25);
 const DESYNC_KICK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_UNANSWERED_HANDSHAKE_RETRIES: u8 = 3;
 
+/// Hard cap on `WireHalf::outbox`: matches `meow-listener`'s backpressure
+/// split so a stalled/slow endpoint or `dialer-proxy` cannot grow `outbox`
+/// unboundedly to OOM. Data egress stops draining `device.tx_queue` at
+/// `OUTBOX_DATA_CAP`, leaving 256 slots for handshakes/cookies/keepalives.
+const OUTBOX_CAP: usize = 4096;
+const OUTBOX_DATA_CAP: usize = OUTBOX_CAP - 256;
+
+/// Cap on `ChannelDevice::rx_hold` packets and bytes (generous for multi-flow
+/// 4 MiB windows while preventing unbounded memory growth under small-packet floods).
+const RX_HOLD_CAP_PACKETS: usize = 8192;
+const RX_HOLD_CAP_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cap on simultaneously bound UDP sockets (each holds 512 KiB of buffers).
+const MAX_UDP_SOCKETS: usize = 512;
+
+/// Direct WireGuard TX `smoltcp` socket buffer (demand-paged via
+/// `SparseSocketBuf`, paired with [`TcpTxPacerConfig::direct_udp`]).
+/// `2 MiB` sustains `> 16 Gbps` at `1 ms` RTT and `~168 Mbps` on `100 ms` WAN
+/// VPN links while [`TcpTxPacer`] caps local/LAN flight to `192 KiB` so
+/// userspace peers (`wireguard-go` / `sing-box`) and unprivileged `208 KiB`
+/// Linux `rmem_max` peers never drop microbursts into `1,000 ms` `smoltcp`
+/// Go-Back-N RTOs, and `st.out` prefetch stays capped at `4` slots (`256 KiB`).
+const DIRECT_TCP_TX_BUF: usize = 2 * 1024 * 1024;
+
+/// Control handles for a spawned [`WgPump`]: mailbox sender plus an atomic
+/// shutdown flag and `wake` notifier so `reset_sessions()` stops the pump
+/// immediately even when the 64-entry mailbox is saturated.
+pub(crate) struct PumpControl {
+    pub(crate) tx: mpsc::Sender<ActorMsg>,
+    pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+}
+
 /// Messages into the pump actor.
 pub(crate) enum ActorMsg {
     /// Open a smoltcp TCP socket toward `remote`; the reply fires once the
@@ -194,7 +228,13 @@ struct WireHalf {
     /// Reusable batch staging queue for `flush_outbox` so idle ticks and
     /// active batches never allocate a fresh `VecDeque` per call.
     staged: VecDeque<Vec<u8>>,
+    /// Ingress AllowedIPs cryptokey-routing filter: decrypted inner packets
+    /// whose source IP falls outside `allowed_ips` are silently dropped.
+    allowed_ips: Arc<[ipnet::IpNet]>,
     reserved: Option<[u8; 3]>,
+    /// True when the latest `flush_outbox` backed off on `WouldBlock` without
+    /// making forward progress (suppresses zero-delay busy spinning).
+    outbox_stalled: bool,
     recv_buf: Vec<u8>,
     /// The batch drain's receive slots: [`WIRE_DRAIN_BUDGET`] independent
     /// `buf_size`-capacity `Vec`s, persistent across passes so a quiet
@@ -265,10 +305,19 @@ impl WireHalf {
     /// API — this is the post-encapsulation mutation the spec requires on
     /// *every* `WriteToNetwork` output, handshake messages included. The
     /// datagram arrives as its own crypto dst buffer — moved, not copied.
+    fn allows_src(&self, src: std::net::IpAddr) -> bool {
+        self.allowed_ips.iter().any(|net| net.contains(&src))
+    }
+
     fn enqueue_wg(&mut self, mut pkt: Vec<u8>) {
         if let Some(reserved) = self.reserved {
             if pkt.len() >= 4 {
                 pkt[1..4].copy_from_slice(&reserved);
+            }
+        }
+        if self.outbox.len() >= OUTBOX_CAP {
+            if let Some(dropped) = self.outbox.pop_front() {
+                self.return_scratch(dropped);
             }
         }
         self.outbox.push_back(pkt);
@@ -430,15 +479,26 @@ impl WireHalf {
                         dst = self.take_scratch();
                         datagram = &mut [];
                     }
-                    TunnResult::WriteToTunnelV4(b, _) | TunnResult::WriteToTunnelV6(b, _) => {
-                        // PATCH(17): `b` is the plaintext the AEAD open
-                        // left inside `slot` at `DATA_PAYLOAD_OFF` —
-                        // record the produced length and let the borrow
-                        // die with the loop so the slot Vec itself can
-                        // move on. A chained empty-datagram flush can
-                        // only produce `WriteToNetwork`/`Done`/`Err`,
-                        // never this arm.
-                        plaintext_len = Some(b.len());
+                    TunnResult::WriteToTunnelV4(b, src) => {
+                        if self.allows_src(std::net::IpAddr::V4(src)) {
+                            plaintext_len = Some(b.len());
+                        } else {
+                            trace!(
+                                "wireguard {}: dropping inbound IPv4 from {src} outside allowed-ips",
+                                self.name
+                            );
+                        }
+                        break;
+                    }
+                    TunnResult::WriteToTunnelV6(b, src) => {
+                        if self.allows_src(std::net::IpAddr::V6(src)) {
+                            plaintext_len = Some(b.len());
+                        } else {
+                            trace!(
+                                "wireguard {}: dropping inbound IPv6 from {src} outside allowed-ips",
+                                self.name
+                            );
+                        }
                         break;
                     }
                 }
@@ -584,66 +644,53 @@ impl WireHalf {
         run_crypto(&mut jobs);
 
         // Phase C — serial post-pass in wire order.
-        for job in jobs {
+        for mut job in jobs {
             let i = job.tag;
-            // The replay mark lives here, not in the worker's open —
-            // this loop is the wire-order sequence the window must
-            // advance in. `mark_received` only runs on a successful
-            // open, exactly where the serial path marks.
-            let mark = match &job.result {
-                Some(Ok(_)) => Some(job.mark_received()),
-                _ => None,
-            };
-            let mut pkt = job.buf;
-            slots[i] = match job.result {
-                Some(Ok(pt_len)) => {
-                    let produced = match mark.unwrap() {
-                        Err(e) => {
-                            self.wire_error(&e, &mut dst);
-                            None
-                        }
-                        Ok(()) => match self.tunn.handle_decrypted_data(
-                            job.receiver_idx,
-                            pt_len,
-                            &mut pkt[..job.wire_len],
-                        ) {
-                            TunnResult::WriteToTunnelV4(b, _)
-                            | TunnResult::WriteToTunnelV6(b, _) => Some(b.len()),
-                            TunnResult::Done => None,
-                            TunnResult::Err(e) => {
-                                self.wire_error(&e, &mut dst);
-                                None
-                            }
-                            TunnResult::WriteToNetwork(_) => {
-                                unreachable!("data post-pass never emits wire output")
-                            }
-                        },
-                    };
-                    match produced {
-                        Some(len) => {
-                            // The same `Bytes` hand-off
-                            // `decapsulate_wire` makes: the Vec becomes
-                            // the plaintext view, no copy.
-                            pkt.truncate(job.wire_len);
-                            let start = meow_wireguard::DATA_PAYLOAD_OFF;
-                            // `push_rx`, not `rx_queue.push_back`: the
-                            // D3 per-poll ingress bound — overflow
-                            // stages in `rx_hold`, `poll_stack`'s burst
-                            // promotes it between polls.
-                            device.push_rx(Bytes::from(pkt).slice(start..start + len));
-                            Vec::with_capacity(self.scratch_len)
-                        }
-                        None => pkt,
+            let mut produced: Option<usize> = None;
+            let mut err_to_handle: Option<meow_wireguard::WireGuardError> = None;
+            match self.tunn.finish_decrypted_job(&mut job) {
+                TunnResult::WriteToTunnelV4(b, src) => {
+                    let len = b.len();
+                    if self.allows_src(std::net::IpAddr::V4(src)) {
+                        produced = Some(len);
+                    } else {
+                        trace!(
+                            "wireguard {}: dropping inbound IPv4 from {src} outside allowed-ips",
+                            self.name
+                        );
                     }
                 }
-                Some(Err(e)) => {
-                    self.wire_error(&e, &mut dst);
-                    pkt
+                TunnResult::WriteToTunnelV6(b, src) => {
+                    let len = b.len();
+                    if self.allows_src(std::net::IpAddr::V6(src)) {
+                        produced = Some(len);
+                    } else {
+                        trace!(
+                            "wireguard {}: dropping inbound IPv6 from {src} outside allowed-ips",
+                            self.name
+                        );
+                    }
                 }
-                None => {
-                    debug_assert!(false, "crypto pool resolves every job");
-                    pkt
+                TunnResult::Done => {}
+                TunnResult::Err(e) => {
+                    err_to_handle = Some(e);
                 }
+                TunnResult::WriteToNetwork(_) => {
+                    unreachable!("data post-pass never emits wire output")
+                }
+            }
+            if let Some(e) = err_to_handle {
+                self.wire_error(&e, &mut dst);
+            }
+            let mut pkt = job.buf;
+            slots[i] = match produced {
+                Some(len) => {
+                    pkt.truncate(job.wire_len);
+                    let start = meow_wireguard::DATA_PAYLOAD_OFF;
+                    device.push_rx(Bytes::from(pkt).slice(start..start + len));
+                    Vec::with_capacity(self.scratch_len)
+                }
+                None => pkt,
             };
         }
         // A worker-lost chunk leaves its slots `mem::take`n — capacity-0
@@ -748,8 +795,28 @@ impl WireHalf {
         // capped at [`TX_DRAIN_BUDGET`]: anything deeper rides the next
         // pass — see the constant for why unbounded admission flooded
         // every downstream UDP buffer.
-        let n = device.tx_queue.len().min(TX_DRAIN_BUDGET);
-        let base = crypto.reserve_tx_counters(n);
+        // Propagate endpoint backpressure into `device.tx_queue` instead of
+        // growing `self.outbox` without bound when the endpoint stalls.
+        let outbox_room = OUTBOX_DATA_CAP.saturating_sub(self.outbox.len());
+        if outbox_room == 0 {
+            return;
+        }
+        let n = device.tx_queue.len().min(TX_DRAIN_BUDGET).min(outbox_room);
+        if n == 0 {
+            return;
+        }
+        let Some(base) = crypto.reserve_tx_counters(n) else {
+            warn!(
+                "wireguard {}: session TX counter exhausted; dropping {n} packets",
+                self.name
+            );
+            for _ in 0..n {
+                if let Some(pkt) = device.tx_queue.pop_front() {
+                    device.return_tx_buf(pkt);
+                }
+            }
+            return;
+        };
         let mut jobs: Vec<TxCryptoJob> = Vec::with_capacity(n);
         for i in 0..n {
             let pkt = device.tx_queue.pop_front().expect("n was snapshotted");
@@ -805,7 +872,7 @@ impl WireHalf {
     /// boringtun's housekeeping — rekey, session expiry, persistent
     /// keepalive — all inside `update_timers` (spec §3.8's manual
     /// keepalive-deadline is subsumed by it).
-    fn tick_timers(&mut self, device: &mut ChannelDevice) -> bool {
+    fn tick_timers(&mut self, _device: &mut ChannelDevice) -> bool {
         if self.tunn.unanswered_handshake_retries() >= MAX_UNANSWERED_HANDSHAKE_RETRIES {
             warn!(
                 "wireguard {}: handshake to {} unanswered after {} retries; stopping pump",
@@ -832,7 +899,6 @@ impl WireHalf {
                 let len = b.len();
                 dst.truncate(len);
                 self.enqueue_wg(dst);
-                let _ = self.decapsulate_wire(device, Vec::new(), 0);
                 true
             }
             TunnResult::Err(e) => {
@@ -899,9 +965,11 @@ impl WireHalf {
     /// pump's `endpoint.recv` arm is on its way to the same verdict
     /// and the actor's exit.
     fn flush_outbox(&mut self, device: &mut ChannelDevice, stats: &mut DropStats) {
+        self.outbox_stalled = false;
         if self.outbox.is_empty() {
             return;
         }
+        let mut flushed_any = false;
         let mut staged = std::mem::take(&mut self.staged);
         staged.clear();
         'drain: while !self.outbox.is_empty() {
@@ -918,6 +986,9 @@ impl WireHalf {
                     }
                     self.endpoint.send_batch(&refs[..count], self.endpoint_addr)
                 };
+                if sent > 0 {
+                    flushed_any = true;
+                }
                 for pkt in staged.drain(..sent) {
                     self.service_bytes += pkt.len();
                     self.return_scratch(pkt);
@@ -928,18 +999,16 @@ impl WireHalf {
                 let pkt = staged.pop_front().expect("non-empty after partial batch");
                 match self.endpoint.try_send(&pkt) {
                     Ok(_) => {
+                        flushed_any = true;
                         self.service_bytes += pkt.len();
                         self.return_scratch(pkt);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // Requeue the rest of the batch ahead of
-                        // whatever the outbox already held, then the
-                        // boundary datagram itself — it must stay
-                        // ahead of its successors.
                         while let Some(tail) = staged.pop_back() {
                             self.outbox.push_front(tail);
                         }
                         self.outbox.push_front(pkt);
+                        self.outbox_stalled = !flushed_any;
                         break 'drain;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
@@ -1023,6 +1092,9 @@ struct WgPump {
     device: ChannelDevice,
     stack: OutboundStack,
     rx: mpsc::Receiver<ActorMsg>,
+    /// Immediate shutdown flag set by `PumpHandle::shutdown()` (so
+    /// `reset_sessions()` tears down the pump even under a full mailbox).
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// Conn → pump work-available signal — the same `Arc` the stack
     /// hands every stream and packet conn. `Notify` pulse-merges:
     /// nudges while the pump is mid-pass collapse to one stored permit.
@@ -1069,7 +1141,8 @@ impl WgPump {
         // it. Floor at the IPv4 minimum so a degenerate `mtu` config cannot
         // make every egress packet unrepresentable.
         let inner_mtu = config.inner_mtu().max(576);
-        let mut device = ChannelDevice::new(inner_mtu);
+        let mut device =
+            ChannelDevice::new_capped(inner_mtu, RX_HOLD_CAP_PACKETS, RX_HOLD_CAP_BYTES);
         let mut iface_config = IfaceConfig::new(HardwareAddress::Ip);
         iface_config.random_seed = rand::random();
         let mut iface = Interface::new(iface_config, &mut device, SmolInstant::now());
@@ -1092,31 +1165,44 @@ impl WgPump {
         // directions — advertised window inbound, in-flight data
         // outbound — so `CHAINED_TCP_SOCK_BUF` keeps each under the
         // front-relay association queues measured to drop them (see the
-        // constant). The endpoint is fixed for the pump's lifetime, so
-        // the pre-split per-dial variant check is the same constant
-        // hoisted to construction.
-        let tcp_socket_buf = if matches!(endpoint, Endpoint::Proxy(_)) {
-            CHAINED_TCP_SOCK_BUF
+        // constant). On direct UDP, RX keeps the demand-paged 4 MiB
+        // window (window-scale 7 for WAN downloads) while TX pairs a
+        // 2 MiB demand-paged buffer with `TcpTxPacer` so unpaced bursts
+        // cannot overflow peers' UDP receive queues into 1 s smoltcp
+        // Go-Back-N RTOs.
+        let is_chained = matches!(endpoint, Endpoint::Proxy(_));
+        let (tcp_rx_buf, tcp_tx_buf) = if is_chained {
+            (CHAINED_TCP_SOCK_BUF, CHAINED_TCP_SOCK_BUF)
         } else {
-            TCP_SOCKET_BUF
+            (TCP_SOCKET_BUF, DIRECT_TCP_TX_BUF)
         };
-        let stack = OutboundStack::new(
+        let mut stack = OutboundStack::new(
             iface,
             OutboundConfig {
                 label: "wireguard",
                 name: config.name.clone(),
-                tcp_socket_buf,
+                tcp_socket_buf: tcp_rx_buf,
+                tcp_tx_socket_buf: Some(tcp_tx_buf),
                 inner_mtu,
                 src_v4: config.ip.map(Into::into),
                 src_v6: config.ipv6.map(Into::into),
                 max_tcp: None,
-                max_udp: None,
+                max_udp: Some(MAX_UDP_SOCKETS),
                 udp_max_payload_v4: None,
                 udp_max_payload_v6: None,
-                udp_close_reaps: false,
+                udp_close_reaps: true,
             },
         );
+        if !is_chained {
+            stack.set_tcp_tx_pacer(Some(TcpTxPacerConfig::direct_udp(tcp_tx_buf)));
+        }
         let wake = stack.wake();
+
+        let allowed_ips: Arc<[ipnet::IpNet]> = if config.allowed_ips.is_empty() {
+            vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()].into()
+        } else {
+            config.allowed_ips.clone().into()
+        };
 
         let buf_size = usize::from(config.mtu).max(2048) + 64;
         Self {
@@ -1128,7 +1214,9 @@ impl WgPump {
                 endpoint_addr,
                 outbox: VecDeque::new(),
                 staged: VecDeque::new(),
+                allowed_ips,
                 reserved: config.reserved,
+                outbox_stalled: false,
                 recv_buf: vec![0u8; buf_size],
                 rx_slots: (0..WIRE_DRAIN_BUDGET)
                     .map(|_| Vec::with_capacity(buf_size))
@@ -1142,6 +1230,7 @@ impl WgPump {
             device,
             stack,
             rx,
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wake,
             last_timer: StdInstant::now(),
             last_service_bytes: 0,
@@ -1301,7 +1390,7 @@ impl WgPump {
     /// Tests drive the drains on `current_thread` runtimes — this is
     /// what keeps them off the panic.
     fn offload_crypto<T>(jobs: &mut Vec<T>, run: fn(&mut Vec<T>)) {
-        let offload = jobs.len() > 2
+        let offload = jobs.len() >= CryptoPool::MIN_PARALLEL_JOBS
             && tokio::runtime::Handle::try_current()
                 .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         if offload {
@@ -1311,16 +1400,29 @@ impl WgPump {
         }
     }
 
-    /// How long `select!` may sleep before smoltcp's timers or the WG tick
-    /// need service. Mailbox, endpoint and wake events all interrupt it —
-    /// and they are the only wake sources the backlog paths need: conn
-    /// writes pulse `wake`, conn-write backlogs stalled on smoltcp tx
-    /// capacity unblock on inbound ACKs (`endpoint.recv`), outbox retries
-    /// ride this very timer cadence. Nothing sleeps with work only it can
-    /// drain, so no busy-wait override is needed.
-    fn sleep_duration(&mut self, now: SmolInstant) -> Duration {
-        let smol_delay = self.stack.poll_delay(now).unwrap_or(IDLE_SLEEP);
-        smol_delay.min(WG_TIMER_INTERVAL.saturating_sub(self.last_timer.elapsed()))
+    /// How long `select!` may sleep before smoltcp's timers, the WG tick, or
+    /// `TcpTxPacer`'s next sub-millisecond microburst refill need service.
+    ///
+    /// Returns `(delay, use_high_res)`: `use_high_res` is `true` whenever
+    /// `TcpTxPacer` has an active sub-`2 ms` pacing wait (even if `smoltcp`'s
+    /// own timer is slightly earlier, so a `50 µs` delayed-ACK remainder can
+    /// never fall onto Tokio's `1 ms` timer wheel and starve a `65 µs` pacer
+    /// deadline), while staying `false` when no flow is actively paced so
+    /// ordinary request/response flows avoid `kevent64`/`timerfd` syscalls.
+    fn sleep_duration_with_mode(&mut self, now: SmolInstant) -> (Duration, bool) {
+        let base = self
+            .stack
+            .poll_delay(now)
+            .unwrap_or(IDLE_SLEEP)
+            .min(WG_TIMER_INTERVAL.saturating_sub(self.last_timer.elapsed()));
+        if !self.wire.outbox_stalled {
+            if let Some(pd) = self.stack.paced_tx_delay(StdInstant::now()) {
+                let delay = base.min(pd);
+                let use_high_res = !delay.is_zero() && pd < Duration::from_millis(2);
+                return (delay, use_high_res);
+            }
+        }
+        (base, false)
     }
 
     /// Whether the service loop owes the shared worker a yield —
@@ -1343,23 +1445,25 @@ impl WgPump {
         &self.stack.stats
     }
 
-    /// The conn-facing half of a service pass as one method — socket
-    /// service, the fairness yield, the interface poll, a second socket
-    /// service, then the egress seal — so `run` and the same-pass pin
-    /// drive the identical sequence.
+    /// The conn-facing half of a service pass as one method — pre-poll RX
+    /// drain, fairness yield, wire drain + `poll_stack`, socket service
+    /// (delivering freshly-polled RX and running `TcpTxPacer` once against
+    /// freshly-ACKed `send_queue`), follow-up poll when TX or timers are
+    /// ready, then egress seal — so `run` and the same-pass pin drive the
+    /// identical sequence.
     ///
-    /// `service_sockets` runs twice (wg-perf R1): the first drains
-    /// conn→socket writes and hands the conns what the *previous*
-    /// pass's poll stacked; `poll_stack` then moves this pass's inbound
-    /// plaintext `rx_queue` → sockets, and the second service delivers
-    /// it *this* pass. Without it inbound plaintext waited a full loop
-    /// plus the `select!` park (up to `IDLE_SLEEP`) for the next pass's
-    /// service — the 12.7 ms RTT cadence the latency fix removes.
+    /// Draining socket RX before `poll_stack` keeps `smoltcp`'s advertised
+    /// receive window up to date (avoiding 0.13 scaled-window truncation on
+    /// saturated RX). Running `service_sockets` once after `poll_stack`
+    /// delivers inbound plaintext in the same pass (wg-perf R1) while letting
+    /// `TcpTxPacer` observe fresh cumulative ACKs before injecting the next
+    /// sub-burst; the follow-up `poll_stack` immediately packetizes newly
+    /// injected TX so it leaves in `drain_device_tx` this pass.
     ///
     /// `run_crypto` is `drain_device_tx`'s seal strategy — see
     /// [`offload_crypto`](Self::offload_crypto).
     async fn service_pass(&mut self, run_crypto: impl FnOnce(&mut Vec<TxCryptoJob>)) {
-        self.service_sockets();
+        self.last_service_bytes += self.stack.drain_tcp_rx();
         // A service pass is synchronous end to end; on the shared
         // worker pool a saturated flow would otherwise monopolise a
         // thread between `select!` parks. Yield once per rolling MiB
@@ -1372,10 +1476,6 @@ impl WgPump {
             self.wire.service_bytes = 0;
             self.last_service_passes = 0;
         }
-        // ITEM C1 hooks bracket the poll/service pair: the scan sees
-        // what poll is offered, the tally sees what a full rx buffer
-        // dropped, and the snapshot reports the interval's state.
-        self.scan_udp_offered();
         // Mid-pass RX drain (D2): everything below is the pass's longest
         // RX-silent stretch — under duplex it would leave the bridge
         // channel unserviced for the full pass and let a peer burst
@@ -1384,8 +1484,27 @@ impl WgPump {
         // the FIFO channel and the crypto pool's in-order merge keep
         // the work identical to a second pass, only sooner.
         self.drain_wire_flood();
-        self.poll_stack(SmolInstant::now());
+        // ITEM C1 hooks bracket the poll/service pair: the scan sees
+        // what poll is offered (including packets just admitted by
+        // `drain_wire_flood`), the tally runs after `service_sockets`
+        // and the follow-up poll so dequeued UDP datagrams are counted
+        // and `rx_scan_pending` stays aligned with `device.rx_queue.len()`.
+        self.scan_udp_offered();
+        let pre_now = SmolInstant::now();
+        if !self.device.rx_queue.is_empty()
+            || !self.device.rx_hold.is_empty()
+            || self.stack.poll_delay(pre_now) == Some(Duration::ZERO)
+        {
+            self.poll_stack(pre_now);
+        }
+        let before_service = self.last_service_bytes;
         self.service_sockets();
+        let smol_now = SmolInstant::now();
+        if self.last_service_bytes != before_service
+            || self.stack.poll_delay(smol_now) == Some(Duration::ZERO)
+        {
+            self.poll_stack(smol_now);
+        }
         self.account_udp_drops();
         self.drain_device_tx(run_crypto);
         self.log_socket_stats();
@@ -1398,25 +1517,43 @@ impl WgPump {
     /// a window an inbound ACK just opened), so the loop must not park:
     /// `ZERO` still runs the `select!`'s other arms one nonblocking
     /// poll before the next pass. A quiet pass sleeps exactly what
-    /// `sleep_duration` reports.
-    fn pass_delay(&mut self, pass_bytes: usize) -> Duration {
-        // A quiet pass may still hold staged inner packets: `rx_hold`
-        // entries are one `fill_rx_queue` away from the stack —
-        // sleeping would strand them on a timer.
-        if self.last_service_bytes + self.wire.service_bytes == pass_bytes
-            && self.device.rx_hold.is_empty()
-        {
-            self.sleep_duration(SmolInstant::now())
-        } else {
-            Duration::ZERO
+    /// `sleep_duration_with_mode` reports.
+    fn pass_delay_with_mode(&mut self, pass_bytes: usize) -> (Duration, bool) {
+        let made_progress = self.last_service_bytes + self.wire.service_bytes != pass_bytes;
+        // When `flush_outbox` backed off on `WouldBlock` with zero forward
+        // progress across the entire pass, back off briefly instead of
+        // spinning at 0 delay (even if `rx_hold` is stalled behind TX cap).
+        if self.wire.outbox_stalled && !made_progress {
+            return (Duration::from_millis(1), false);
         }
+        // A quiet pass may still hold staged inner packets (`rx_queue` /
+        // `rx_hold`) or socket RX ready to forward into `read_tx` —
+        // sleeping would strand them on a timer.
+        if !made_progress
+            && self.device.rx_queue.is_empty()
+            && self.device.rx_hold.is_empty()
+            && !self.stack.has_ready_tcp_rx()
+        {
+            self.sleep_duration_with_mode(SmolInstant::now())
+        } else {
+            (Duration::ZERO, false)
+        }
+    }
+
+    #[cfg(test)]
+    fn pass_delay(&mut self, pass_bytes: usize) -> Duration {
+        self.pass_delay_with_mode(pass_bytes).0
     }
 
     async fn run(mut self) {
         self.kick_handshake();
         self.flush_outbox();
         let mut parked_msg: Option<ActorMsg> = None;
+        let mut timer = HighResTimer::new();
         'outer: loop {
+            if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                break 'outer;
+            }
             // Progress guard for the pass-end park — see `pass_delay`.
             // Snapshot before `drain_wire`, the pass's first byte mover;
             // a mid-pass yield resets the counter and the inequality
@@ -1475,7 +1612,7 @@ impl WgPump {
                 .await;
             self.flush_outbox();
 
-            let delay = self.pass_delay(pass_bytes);
+            let (delay, use_high_res) = self.pass_delay_with_mode(pass_bytes);
             tokio::select! {
                 biased;
                 msg = self.rx.recv() => match msg {
@@ -1520,7 +1657,13 @@ impl WgPump {
                     }
                 },
                 _ = self.wake.notified() => {},
-                _ = tokio::time::sleep(delay) => {},
+                _ = async {
+                    if use_high_res {
+                        timer.sleep(delay).await;
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
+                } => {},
             }
         }
         debug!("wireguard {}: pump stopped", self.name);
@@ -1542,10 +1685,15 @@ pub(crate) fn spawn_pump(
     config: &WireGuardConfig,
     endpoint: Endpoint,
     endpoint_addr: SocketAddr,
-) -> (mpsc::Sender<ActorMsg>, tokio::task::JoinHandle<()>) {
+) -> (PumpControl, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<ActorMsg>(ACTOR_MAILBOX);
     let pump = WgPump::new(config, endpoint, endpoint_addr, rx);
-    (tx, tokio::spawn(pump.run()))
+    let ctrl = PumpControl {
+        tx,
+        shutdown: Arc::clone(&pump.shutdown),
+        wake: Arc::clone(&pump.wake),
+    };
+    (ctrl, tokio::spawn(pump.run()))
 }
 
 // Re-exported for the whitebox tests (`WgPacketConn`'s pre-send policy
@@ -1573,18 +1721,7 @@ mod tests {
         let (_read_tx, read_rx) = mpsc::channel(4);
         let wake = Arc::new(tokio::sync::Notify::new());
         (
-            WgStream {
-                remote: "t".into(),
-                rx: read_rx,
-                tx,
-                wake: Arc::clone(&wake),
-                pending_read: None,
-                pending_write: None,
-                write_reserve: None,
-                write_permit: None,
-                read_eof: false,
-                write_done: false,
-            },
+            WgStream::new("t".into(), read_rx, tx, Arc::clone(&wake)),
             rx,
             wake,
         )
@@ -1602,13 +1739,13 @@ mod tests {
             Pin::new(&mut stream).poll_write(&mut cx, b"bb"),
             Poll::Ready(Ok(2))
         ));
-        // Queue full → the item is stashed, the poll parks on a channel
-        // reservation (`write_reserve`).
+        // Queue full → poll parks on a channel reservation (`write_reserve`)
+        // without stashing caller bytes.
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, b"cc"),
             Poll::Pending
         ));
-        assert!(stream.pending_write.is_some());
+        assert!(stream.write.write_reserve.is_some());
         // The pump drains both queued items — freed capacity is the wake
         // the reservation waits on; no separate notify exists.
         assert!(matches!(rx.try_recv(), Ok(TcpIo::Data(_))));
@@ -2828,6 +2965,10 @@ mod tests {
             .expect("flow state")
             .dead_since = Some(StdInstant::now() - TCP_ORPHAN_GRACE);
         pump.service_sockets();
+        // Deferred RST: poll_stack transmits the abort RST and clears tuple,
+        // then the next service_sockets reaps the socket and frees the port.
+        pump.poll_stack(SmolInstant::now());
+        pump.service_sockets();
         assert!(
             !pump.stack.tcp.contains_key(&handle),
             "the orphaned socket must be reaped once grace expires"
@@ -2873,6 +3014,9 @@ mod tests {
         let client_secret = x25519::StaticSecret::from([0x81; 32]);
         let server_public = x25519::PublicKey::from(&x25519::StaticSecret::from([0x82; 32]));
         let mut pump = pump_for_test(&test_config(&client_secret, &server_public));
+        // Exercise the unpaced full-TX-buffer jam (matching chained WG endpoints)
+        // where `can_send()` itself turns false and `st.out` hits `TCP_WRITE_QUEUE`.
+        pump.stack.set_tcp_tx_pacer(None);
 
         let (reply_tx, mut reply_rx) = oneshot::channel();
         pump.dial_tcp("203.0.113.1:443".parse().unwrap(), "t".into(), reply_tx);
@@ -2906,11 +3050,11 @@ mod tests {
             Err(e) => panic!("dial did not resolve in one pass: {e}"),
         };
 
-        // Jam the socket: a window's worth of payload fills the 1 MiB
+        // Jam the socket: a window's worth of payload fills the direct
         // tx buffer and no ACK ever lands to drain it — the
         // zero-window stand-in that holds `can_send` false forever.
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let window_fill = vec![0xAB; TCP_SOCKET_BUF];
+        let window_fill = vec![0xAB; DIRECT_TCP_TX_BUF];
         assert!(matches!(
             Pin::new(&mut *conn).poll_write(&mut cx, &window_fill),
             Poll::Ready(Ok(_))
@@ -2966,6 +3110,8 @@ mod tests {
             .expect("flow state")
             .dead_since = Some(StdInstant::now() - TCP_ORPHAN_GRACE);
         pump.service_sockets();
+        pump.poll_stack(SmolInstant::now());
+        pump.service_sockets();
         assert!(
             !pump.stack.tcp.contains_key(&handle),
             "the jammed orphan must be reaped once grace expires"
@@ -2974,6 +3120,195 @@ mod tests {
             !pump.stack.used_ports.contains(&port),
             "ephemeral port {port} leaked"
         );
+    }
+
+    /// Direct WireGuard enables `TcpTxPacer`: a large burst on an established
+    /// socket injects at most one `64 KiB` pass budget, stops at the `96 KiB`
+    /// unpaced ceiling without an ACK, reports a sub-millisecond pacing delay
+    /// while `cwnd` remains open, caps `st.out` prefetch at `4` chunks, and
+    /// still reaps an orphaned conn whose full channel drops.
+    #[tokio::test(flavor = "current_thread")]
+    async fn direct_wg_paces_burst_bounds_out_prefetch_and_reaps_jammed_orphan() {
+        let client_secret = x25519::StaticSecret::from([0x83; 32]);
+        let server_public = x25519::PublicKey::from(&x25519::StaticSecret::from([0x84; 32]));
+        let mut pump = pump_for_test(&test_config(&client_secret, &server_public));
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        pump.dial_tcp("203.0.113.1:443".parse().unwrap(), "t".into(), reply_tx);
+        let handle = *pump.stack.tcp.keys().next().unwrap();
+        let port = *pump.stack.used_ports.iter().next().unwrap();
+
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
+        let syn = pump.device.tx_queue.back().expect("the dial emitted a SYN");
+        let local_port = u16::from_be_bytes([syn[20], syn[21]]);
+        let isn = u32::from_be_bytes(syn[24..28].try_into().unwrap());
+        let syn_ack = tcp_seg_v4(
+            "203.0.113.1".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+            443,
+            local_port,
+            5000,
+            isn.wrapping_add(1),
+            0x12,
+        );
+        pump.device.push_rx(Bytes::from(syn_ack));
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
+        pump.service_sockets();
+        let mut conn = reply_rx.try_recv().unwrap().unwrap();
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let burst = vec![0xAB; 256 * 1024];
+        assert!(matches!(
+            Pin::new(&mut *conn).poll_write(&mut cx, &burst),
+            Poll::Ready(Ok(_))
+        ));
+
+        // Pass 1: pacer caps single-pass injection to 64 KiB.
+        pump.service_sockets();
+        assert_eq!(
+            pump.stack.tcp_socket(handle).send_queue(),
+            64 * 1024,
+            "first paced pass must cap injection at max_pass_inject (64 KiB)"
+        );
+        pump.poll_stack(SmolInstant::now());
+        pump.device.tx_queue.clear();
+
+        // Pass 2: pacer injects up to the 96 KiB unpaced microburst ceiling
+        // (plus any sub-microsecond leaky-bucket refill elapsed since pass 1),
+        // never exceeding `initial_cwnd` (128 KiB) without an ACK.
+        pump.service_sockets();
+        let sq = pump.stack.tcp_socket(handle).send_queue();
+        assert!(
+            (96 * 1024..=128 * 1024).contains(&sq),
+            "second paced pass must bound flight within 96..=128 KiB, got {sq}"
+        );
+        pump.poll_stack(SmolInstant::now());
+        pump.device.tx_queue.clear();
+        if sq < 128 * 1024 {
+            let paced = pump
+                .stack
+                .paced_tx_delay(StdInstant::now())
+                .expect("initial_cwnd (128 KiB) still open below 128 KiB");
+            assert!(
+                paced < Duration::from_millis(1),
+                "paced_tx_delay must schedule a sub-millisecond refill, got {paced:?}"
+            );
+            let (sleep_dur, use_high_res) = pump.sleep_duration_with_mode(SmolInstant::now());
+            assert!(
+                sleep_dur <= paced,
+                "sleep_duration must honor TcpTxPacer's sub-millisecond deadline"
+            );
+            if !sleep_dur.is_zero() {
+                assert!(
+                    use_high_res,
+                    "sub-2ms TcpTxPacer deadline ({sleep_dur:?}) must select HighResTimer"
+                );
+            }
+            // Even when `WG_TIMER_INTERVAL` expires earlier than `paced` (so
+            // `base < pd`), `use_high_res` must stay `true` whenever `delay`
+            // is non-zero — falling back to Tokio's 1 ms wheel would starve
+            // the active `TcpTxPacer` sub-burst for >1 ms.
+            pump.last_timer = StdInstant::now()
+                - WG_TIMER_INTERVAL
+                    .checked_sub(Duration::from_micros(20))
+                    .unwrap();
+            let (clamped_dur, clamped_hr) = pump.sleep_duration_with_mode(SmolInstant::now());
+            if !clamped_dur.is_zero() {
+                assert!(
+                    clamped_dur <= paced && clamped_hr,
+                    "earlier base timer ({clamped_dur:?}) under active pacer ({paced:?}) must still use HighResTimer"
+                );
+            }
+            pump.last_timer = StdInstant::now();
+        }
+
+        // Advance past `initial_cwnd` (128 KiB) without ACKs so `pacer_budget`
+        // stays 0 regardless of elapsed wall time, then fill `st.out` (capped
+        // at 4 under pacing) and `write_rx`, drop the conn mid-jam, and
+        // confirm orphan grace still reaps it cleanly.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_micros(100)).await;
+            pump.service_sockets();
+            if pump.stack.tcp_socket(handle).send_queue() >= 128 * 1024 {
+                break;
+            }
+        }
+        assert_eq!(
+            pump.stack.tcp_socket(handle).send_queue(),
+            128 * 1024,
+            "without ACKs, flight must stall at initial_cwnd (128 KiB)"
+        );
+        assert!(
+            pump.stack.paced_tx_delay(StdInstant::now()).is_none(),
+            "at initial_cwnd with no ACKs, pacer must park awaiting wire ACKs"
+        );
+        assert!(
+            !pump.sleep_duration_with_mode(SmolInstant::now()).1,
+            "non-paced smoltcp/idle waits must stay on Tokio's zero-syscall timer wheel"
+        );
+        let chunk = [0xCD; 1024];
+        while matches!(
+            Pin::new(&mut *conn).poll_write(&mut cx, &chunk),
+            Poll::Ready(Ok(_))
+        ) {}
+        pump.service_sockets();
+        assert_eq!(
+            pump.stack.tcp.get(&handle).expect("flow state").out.len(),
+            4,
+            "paced `st.out` prefetch must stay capped at 4 chunks"
+        );
+        while matches!(
+            Pin::new(&mut *conn).poll_write(&mut cx, &chunk),
+            Poll::Ready(Ok(_))
+        ) {}
+        drop(conn);
+        pump.service_sockets();
+        let st = pump.stack.tcp.get(&handle).expect("flow state");
+        assert!(!st.write_rx.is_empty());
+        assert!(st.dead_since.is_some());
+        pump.stack
+            .tcp
+            .get_mut(&handle)
+            .expect("flow state")
+            .dead_since = Some(StdInstant::now() - TCP_ORPHAN_GRACE);
+        pump.service_sockets();
+        pump.poll_stack(SmolInstant::now());
+        pump.service_sockets();
+        assert!(!pump.stack.tcp.contains_key(&handle));
+        assert!(!pump.stack.used_ports.contains(&port));
+    }
+
+    /// Chained WireGuard (`Endpoint::Proxy`) already bounds both RX and TX
+    /// sockets to `CHAINED_TCP_SOCK_BUF` (`64 KiB`), so it must not attach
+    /// `TcpTxPacer` or invoke `HighResTimer`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn chained_wg_keeps_unpaced_64k_buffers() {
+        let client_secret = x25519::StaticSecret::from([0x85; 32]);
+        let server_public = x25519::PublicKey::from(&x25519::StaticSecret::from([0x86; 32]));
+        let peer = SocketAddr::from(([203, 0, 113, 7], 51820));
+        let local_addr = SocketAddr::from(([192, 0, 2, 4], 41000));
+        let (sent, _received) = mpsc::channel(WIRE_DRAIN_BUDGET);
+        let conn = Arc::new(RecordingPacketConn::new(sent, local_addr));
+        let endpoint = Endpoint::Proxy(meow_wgstack::ProxyEndpoint::new(conn, peer, local_addr));
+        let (_tx, rx) = mpsc::channel(4);
+        let mut pump = WgPump::new(
+            &test_config(&client_secret, &server_public),
+            endpoint,
+            peer,
+            rx,
+        );
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        pump.dial_tcp("203.0.113.1:443".parse().unwrap(), "c".into(), reply_tx);
+        let handle = *pump.stack.tcp.keys().next().unwrap();
+        assert!(
+            pump.stack.tcp[&handle].tx_pacer.is_none(),
+            "chained WireGuard must leave TcpTxPacer disabled"
+        );
+        let sock = pump.stack.tcp_socket(handle);
+        assert_eq!(sock.recv_capacity(), CHAINED_TCP_SOCK_BUF);
+        assert_eq!(sock.send_capacity(), CHAINED_TCP_SOCK_BUF);
+        assert!(!pump.sleep_duration_with_mode(SmolInstant::now()).1);
     }
 
     /// The negative half of the arm: a conn with both channel halves
@@ -3268,36 +3603,28 @@ mod tests {
 
         conn.close().expect("close");
         pump.service_sockets();
-        assert_eq!(
-            pump.stack.udp.len(),
-            1,
-            "best-effort WG close must not reap through the actor close bit"
+        assert!(
+            pump.stack.udp.is_empty(),
+            "actor-visible WG close must reap the socket even under a full write queue"
         );
         assert!(
-            pump.stack.used_ports.contains(&local.port()),
-            "the live socket keeps its ephemeral port"
+            !pump.stack.used_ports.contains(&local.port()),
+            "the reaped socket must return its ephemeral port"
         );
-        assert!(
-            !reader.is_finished(),
-            "the parked reader stays parked while the socket lives"
-        );
+        let read_res = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("the parked reader must unblock on close")
+            .expect("reader task joins");
+        assert!(read_res.is_err(), "reader must see session-closed error");
         let parked_write = tokio::time::timeout(Duration::from_secs(2), writer)
             .await
             .expect("the pending writer must be released")
             .expect("writer task joins");
-        assert_eq!(
-            parked_write.expect("WG's admitted writer reports the enqueue"),
-            b"pending".len(),
-            "WG's best-effort close must not rewrite an admitted write into a close error"
-        );
-        reader.abort();
-        let _ = reader.await;
-        drop(conn);
-        pump.service_sockets();
         assert!(
-            pump.stack.udp.is_empty(),
-            "dropping the conn still reaps the WG socket"
+            parked_write.is_err(),
+            "writer parked across close must see session-closed error"
         );
+        drop(conn);
     }
 
     /// ITEM C1 gate: overflow the inner UDP socket in both directions
@@ -3728,6 +4055,11 @@ mod tests {
         assert_eq!(pump.pass_delay(0), Duration::ZERO);
         // The snapshot consumed → the next quiet pass parks again.
         assert_ne!(pump.pass_delay(1), Duration::ZERO);
+        // Staged packet remaining in `rx_queue` → must not park on a timer.
+        pump.device.rx_queue.push_back(Bytes::from_static(&[0x45]));
+        assert_eq!(pump.pass_delay(1), Duration::ZERO);
+        pump.device.rx_queue.clear();
+        assert_ne!(pump.pass_delay(1), Duration::ZERO);
     }
 
     // ── flush_outbox / scratch-pool pins ─────────────────────────
@@ -3989,13 +4321,10 @@ mod tests {
         assert_send::<WgPump>();
     }
 
-    /// P7-3 §3.3: the `STRUCTURAL COPY` rationale blocks sit next to the
-    /// smoltcp receive sites they explain (TCP `recv` and UDP
-    /// `recv_slice`) — pin the anchors so the notes cannot rot away from
-    /// the code. Both copies are structural, not eliminated work.
+    /// Verify `STRUCTURAL COPY` rationale anchors remain intact in `meow-wgstack`.
     #[test]
     fn structural_recv_copy_comment_exists() {
-        let src = include_str!("pump.rs");
+        let src = include_str!("../../../meow-wgstack/src/outbound.rs");
         assert!(
             src.matches("STRUCTURAL COPY").count() >= 2,
             "TCP and UDP smoltcp-receive copies must each carry a STRUCTURAL COPY note"
@@ -4232,5 +4561,95 @@ mod tests {
             reply_rx.await.is_err(),
             "expired pump must drop wakeup UdpBind before answering so adapter respawns"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingress_allowed_ips_drops_spoofed_inner_source_and_outbox_is_bounded() {
+        let client_secret = x25519::StaticSecret::from([0x91; 32]);
+        let client_public = x25519::PublicKey::from(&client_secret);
+        let server_secret = x25519::StaticSecret::from([0x92; 32]);
+        let server_public = x25519::PublicKey::from(&server_secret);
+
+        let mut cfg = test_config(&client_secret, &server_public);
+        cfg.allowed_ips = vec!["10.99.0.0/16".parse().unwrap()];
+        let mut pump = pump_for_test(&cfg);
+        let mut server = Tunn::new(server_secret, client_public, None, None, 0, None);
+        let mut wire = vec![0u8; 2048];
+        // Complete a real Noise handshake between pump and server.
+        pump.kick_handshake();
+        let init = pump.wire.outbox.pop_front().expect("handshake init");
+        let resp = {
+            let TunnResult::WriteToNetwork(r) = server.decapsulate(None, &init, &mut wire) else {
+                panic!("server answers init");
+            };
+            r.to_vec()
+        };
+        let rlen = resp.len();
+        let _ = pump.decapsulate_wire(resp, rlen);
+        let ka = pump.wire.outbox.pop_front().expect("confirming keepalive");
+        assert!(matches!(
+            server.decapsulate(None, &ka, &mut wire),
+            TunnResult::Done
+        ));
+
+        // 1. Spoofed source 192.0.2.55 (outside 10.99.0.0/16) must be dropped.
+        let spoofed = tcp_seg_v4_data(
+            "192.0.2.55".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+            443,
+            50000,
+            1,
+            1,
+            0x18,
+            b"spoofed",
+        );
+        let TunnResult::WriteToNetwork(w) = server.encapsulate(&spoofed, &mut wire) else {
+            panic!("server seals spoofed packet");
+        };
+        let n = w.len();
+        assert!(
+            pump.decapsulate_wire(w.to_vec(), n).is_some(),
+            "spoofed source must be rejected and slot returned for reuse"
+        );
+        assert!(
+            pump.device.rx_queue.is_empty(),
+            "spoofed inner packet must never enter device.rx_queue"
+        );
+
+        // 2. Allowed source 10.99.1.5 must be admitted.
+        let allowed = tcp_seg_v4_data(
+            "10.99.1.5".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+            443,
+            50000,
+            1,
+            1,
+            0x18,
+            b"legit",
+        );
+        let TunnResult::WriteToNetwork(w2) = server.encapsulate(&allowed, &mut wire) else {
+            panic!("server seals allowed packet");
+        };
+        let n2 = w2.len();
+        assert!(
+            pump.decapsulate_wire(w2.to_vec(), n2).is_none(),
+            "allowed source must consume slot into rx_queue"
+        );
+        assert_eq!(pump.device.rx_queue.len(), 1);
+
+        // 3. Outbox backpressure: when outbox is at OUTBOX_DATA_CAP,
+        // drain_device_tx must stop pulling from device.tx_queue.
+        while pump.wire.outbox.len() < OUTBOX_DATA_CAP {
+            pump.wire.outbox.push_back(vec![0u8; 32]);
+        }
+        pump.device.tx_queue.push_back(allowed);
+        pump.wire
+            .drain_device_tx(&mut pump.device, CryptoPool::run_tx_shared);
+        assert_eq!(
+            pump.device.tx_queue.len(),
+            1,
+            "drain_device_tx must leave tx_queue untouched when outbox is at OUTBOX_DATA_CAP"
+        );
+        assert_eq!(pump.wire.outbox.len(), OUTBOX_DATA_CAP);
     }
 }

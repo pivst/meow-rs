@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
+http-capture = ["surge-module-core", "meow-http/http-capture"]
+surge-module-core = ["dep:meow-module", "dep:meow-http", "dep:zeroize", "dep:boring"]
+surge-module = ["surge-module-core", "meow-http/scripts"]
 default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "dns-encrypted"]
 ss = ["meow-proxy/ss"]
 # Built-in SIP003 plugin transports on the `ss` outbound — opt-in, each
@@ -35,6 +38,9 @@ vless-encryption = ["vless", "meow-proxy/vless-encryption"]
 vmess = ["meow-proxy/vmess"]
 anytls = ["meow-proxy/anytls"]
 hysteria2 = ["meow-proxy/hysteria2"]
+# TUIC v5 outbound (`type: tuic`) — opt-in, bundled into the app `full`
+# profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).
+tuic = ["meow-proxy/tuic"]
 # WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free
 # boringtun noise over a smoltcp stack; opt-in, bundled into the app `full`
 # profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).
@@ -49,6 +55,14 @@ wireguard = ["meow-proxy/wireguard", "dep:x25519-dalek"]
 # shared smoltcp socket table; opt-in, bundled into the app `full`
 # profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).
 masque = ["meow-proxy/masque"]
+# Native pure-Rust Tailscale & Headscale mesh integration (`type: tailscale`);
+# opt-in, bundled into `meow-app/full` and excluded from `minimal`.
+tailscale = [
+    "meow-common/tailscale",
+    "meow-proxy/tailscale",
+    "meow-dns/tailscale",
+    "meow-rules/tailscale",
+]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["meow-proxy/trusttunnel"]
 # `quic: true` for that outbound; see meow-proxy's `trusttunnel-h3`.
@@ -79,6 +93,10 @@ dns-encrypted = ["meow-dns/encrypted"]
 dns-quic = ["dns-encrypted", "meow-dns/quic-dns"]
 
 [dependencies]
+boring = { workspace = true, optional = true }
+meow-module = { workspace = true, optional = true }
+meow-http = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true, features = ["serde"] }
 meow-common = { workspace = true }
 meow-trie = { workspace = true }
 meow-dns = { workspace = true, default-features = false }

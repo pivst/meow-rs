@@ -64,7 +64,7 @@ Listeners (HTTP/SOCKS5/Mixed/TProxy/TUN/WireGuard/AnyTLS/VLESS)
 
 ### Workspace Crates
 
-The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md) for crate-boundary policy):
+The workspace has 20 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md) for crate-boundary policy):
 
 | Crate | Purpose |
 |-------|---------|
@@ -75,11 +75,14 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 | `meow-wireguard` | Vendored fork of `boringtun` 0.7.1 (BSD-3, Cloudflare): `noise/` + serialization only, `ring` patched onto workspace RustCrypto crates — see `PATCHES.md` for the replay list. Pulled in by `meow-proxy`'s opt-in `wireguard` feature and `meow-listener`'s `listener-wireguard` |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard adapters/listeners (channel-backed smoltcp `Device`, per-conn `WgStream` AsyncRead/AsyncWrite shim, queue/buffer constants, endpoint `SO_RCVBUF` enlarger); consumed by `meow-proxy`'s opt-in `wireguard` feature and the WG inbound listener |
 | `meow-transport` | Composable stream-transport layers (TLS, WebSocket, gRPC, HTTP/2, HTTP Upgrade) — protocol-agnostic, no dep on other meow-rs crates (see [ADR-0001](docs/adr/0001-meow-transport-crate.md)) |
-| `meow-proxy` | Proxy protocol implementations (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject, Rematch, DNS), groups (Selector, URLTest, Fallback, LoadBalance, Relay), and health probing |
-| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, process, logic composition) |
+| `meow-proxy` | Proxy protocol implementations (SS, Trojan, VLESS, VMess, Hysteria2, TUIC, Snell, AnyTLS, WireGuard, Tailscale, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject, Rematch, DNS), groups (Selector, URLTest, Fallback, LoadBalance, Relay), and health probing |
+| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, Tailscale, process, logic composition) |
+| `meow-module` | Surge module and script declaration parser |
+| `meow-quickjs` | Vendored QuickJS-NG engine and Rust standard-library wrapper for Linux script hooks |
+| `meow-http` | Host-scoped HTTPS processing, header rewrites and HTTP hooks (QuickJS-NG on Linux, JavaScriptCore on macOS and iOS) |
 | `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), UDP server |
 | `meow-tunnel` | Core routing engine: TCP/UDP relay, rule matching dispatch, connection statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus TUN behind `listener-tun`, WireGuard behind `listener-wireguard`, AnyTLS behind `listener-anytls`, and the VLESS Vision/REALITY server behind `listener-vless`) |
+| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus TUN behind `listener-tun`, WireGuard behind `listener-wireguard`, Tailscale behind `listener-tailscale`, AnyTLS behind `listener-anytls`, and the VLESS Vision/REALITY server behind `listener-vless`) |
 | `meow-config` | YAML configuration parsing into typed structs |
 | `meow-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query |
 | `meow-app` | CLI entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API → health checks → subscription refresh |
@@ -204,6 +207,16 @@ cargo test -p meow-proxy --features wireguard --lib --test wireguard_integration
 # `minimal` must not pull the WG stack: must print nothing.
 cargo tree -p meow-app --no-default-features --features minimal --edges normal | grep -wE 'meow-wireguard|meow-wgstack|smoltcp'
 
+# TUIC v5 outbound (#1236) is opt-in behind `tuic` in `full` only: the
+# quiche/BoringSSL client + parser legs compile only under explicit feature
+# runs. Run clippy and tests with the feature on, and prove `minimal` does
+# not pull it (must print nothing).
+cargo clippy -p meow-proxy --no-default-features --features tuic --all-targets -- -D warnings
+cargo test -p meow-proxy --no-default-features --features tuic --lib --test tuic_zero_rtt_rejection
+cargo test -p meow-config --features tuic --test tuic_config_test
+cargo test -p meow-config --no-default-features --test tuic_config_test
+cargo tree -p meow-app --no-default-features --features minimal --edges normal | grep -wE 'quiche'
+
 # `minimal` must not pull the HTTPS controller's TLS edge (`api-tls`, issue
 # #974): boring/tokio-boring stay in the graph via meow-transport, so this
 # checks meow-api's *direct* deps — must print nothing.
@@ -221,6 +234,19 @@ cargo tree -p meow-wgstack --edges normal | grep -wE 'ring|ring_compat|aws-lc'
 cargo test -p meow-listener --features listener-wireguard --lib --test wireguard_listener
 cargo test -p meow-config --features wireguard --test wireguard_listener_config_test
 cargo test -p meow-config --no-default-features --test wireguard_listener_config_test
+
+# Native pure-Rust Tailscale & Headscale (`type: tailscale` + `listeners: - type: tailscale`,
+# spec `docs/specs/tailscale.md`) is opt-in behind `tailscale` and `listener-tailscale`
+# (`full` only, never `minimal`). The `cargo tree` grep must print nothing.
+cargo clippy -p meow-proxy --no-default-features --features tailscale --all-targets -- -D warnings
+cargo clippy -p meow-listener --no-default-features --features listener-tailscale --all-targets -- -D warnings
+cargo tree -p meow-proxy --no-default-features --features tailscale --edges normal | grep -E '(^| )(ring|ring_compat|aws-lc|aws-lc-rs|rustls|tokio-rustls) v'
+cargo test -p meow-proxy --no-default-features --features tailscale --lib tailscale
+cargo test -p meow-proxy --no-default-features --features tailscale --test tailscale_e2e
+cargo test -p meow-listener --no-default-features --features listener-tailscale --lib tailscale
+cargo test -p meow-config --features tailscale --test tailscale_config_test
+cargo test -p meow-config --no-default-features --test tailscale_config_test
+cargo test -p meow-api --features listener-tailscale --test api_test tailscale
 
 # The official TrustTunnel test peer is required for the e2e target.
 # Fetch with `bash scripts/fetch-trusttunnel-endpoint.sh /tmp/meow-tt-peer`,
@@ -243,7 +269,7 @@ cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
   --test socks5_udp_user --test ss_listener_integration --test host_validation \
   --test direct_udp_binding --test socket_factory_snapshot --test linux_dns_reply \
   --test common_test --test dns_cache_test --test dns_response_rules \
-  --test proxy_routed_dns --test config_test \
+  --test proxy_routed_dns --test config_test --test surge_module_test \
   --test tun_config_test --test sniffer_config_test --test dialer_proxy_group \
   --test statistics_test --test rule_target_missing_falls_back_visibly --test rules_test \
   --test api_test --test api_endpoint_test --test api_logs_ws_test --test meow_cli_test \
@@ -259,7 +285,14 @@ cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
   --test crate_publish_metadata_test \
   --test yaml_backend_test \
   --test yaml_boundary_test \
-  --test smux_singbox_integration
+  --test smux_singbox_integration \
+  --test tuic_singbox_integration
+
+# Linux Surge scripts through the mixed listener and config reload (Node.js, curl, OpenSSL)
+cargo build --locked -p meow-app --bin meow
+node tests/test_surge_scripts.mjs
+cargo test -p meow-config --no-default-features --features surge-module-core --test surge_module_test
+cargo test -p meow-config --no-default-features --test surge_module_test
 
 # `-p meow-api` builds api_test WITHOUT `listener-tun` (meow-app's `full`
 # never enters the graph), so the `cfg(not(feature = "listener-tun"))`
@@ -280,6 +313,20 @@ tunnel → VLESS adapter + smux) against a real sing-box server and **fails**
 version from https://github.com/SagerNet/sing-box/releases or point
 `SINGBOX_BIN` at it. `MEOW_SMUX_E2E_ALLOW_SKIP=1` prints a loud explicit
 skip for local runs only — CI must never set it.
+
+`tuic_singbox_integration` does the same for the TUIC v5 outbound (config
+→ mixed listener → tunnel → TUIC adapter → real sing-box TUIC inbound):
+TCP echo, UDP `native` / `quic` / `udp-over-stream` v2, wrong-password
+rejection, concurrent pool dials, domain targets, and real 0-RTT early data.
+It **fails** when sing-box is missing (`SINGBOX_BIN` or PATH);
+`MEOW_TUIC_E2E_ALLOW_SKIP=1` prints a loud explicit skip for local runs
+only — CI must never set it.
+
+`tuic_zero_rtt_rejection` (meow-proxy, feature `tuic`) is self-contained
+(no external binary): it drives a minimal quiche server that issues an
+early-data ticket in phase 1 and disables early data in phase 2, asserting
+the client actually sends 0-RTT packets and falls back to 1-RTT without
+reporting early data as accepted.
 
 `restls_e2e`'s upstream-interop leg drives the tagged-record wire protocol
 against a real upstream peer (`metacubex/restls-client-go`'s

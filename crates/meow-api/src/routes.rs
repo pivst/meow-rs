@@ -251,6 +251,9 @@ pub struct DnsServerHandle {
     /// strong ref briefly past the task's join. `None` for handles whose
     /// socket never passed through [`meow_dns::BoundDnsServer`].
     pub socket: Option<std::sync::Weak<tokio::net::UdpSocket>>,
+    /// Graceful-stop handle for the serve loop. `None` for test/hand-made
+    /// handles; process shutdown then falls back to aborting the task.
+    pub shutdown: Option<meow_dns::DnsServerShutdown>,
 }
 
 /// A listener [`install_dns_publish`] retired: its task was aborted but
@@ -356,6 +359,9 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
     drain_retired_dns().await;
 }
 
+/// Wake resource schedulers after a successful full profile replacement.
+pub static CONFIG_RELOADED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// The API server owns one raw/runtime configuration, so all mutation
 /// endpoints share one commit lane. Reads remain independent.
 ///
@@ -364,6 +370,22 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
 /// /configs` rebuild and its raw-config write, silently reverting the
 /// subscription-owned sections (issue #514).
 pub static CONFIG_MUTATION: Mutex<()> = Mutex::const_new(());
+
+/// Latched when process shutdown begins. Late reloads that were already
+/// holding `CONFIG_MUTATION` must not install a new resolver or DNS listener
+/// after shutdown has drained/stabilized state.
+static SHUTDOWN_FENCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Latch the shutdown fence so queued/ongoing config mutations cannot publish
+/// a resolver or DNS listener after shutdown has started.
+pub fn begin_shutdown() {
+    SHUTDOWN_FENCE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether process shutdown has begun.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_FENCE.load(std::sync::atomic::Ordering::Acquire)
+}
 
 impl AppState {
     pub fn has_secret(&self) -> bool {
@@ -626,6 +648,30 @@ fn is_json_media_type(t: &str) -> bool {
                 .is_some_and(|tail| tail.eq_ignore_ascii_case("+json")))
 }
 
+async fn get_scripts(State(state): State<Arc<AppState>>) -> Json<Vec<serde_json::Value>> {
+    Json(
+        state
+            .tunnel
+            .route_snapshot()
+            .https
+            .as_ref()
+            .map(|p| p.script_list())
+            .unwrap_or_default(),
+    )
+}
+
+async fn get_script_logs(State(state): State<Arc<AppState>>) -> Json<Vec<serde_json::Value>> {
+    Json(
+        state
+            .tunnel
+            .route_snapshot()
+            .https
+            .as_ref()
+            .map(|p| p.recent_events())
+            .unwrap_or_default(),
+    )
+}
+
 pub fn create_router(state: Arc<AppState>) -> Router {
     // WS routes — accept header or ?token= query param for browser dashboard compat.
     // REST API routes gated behind the Bearer middleware (header-only).
@@ -669,6 +715,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/configs",
             get(get_configs).put(put_configs).patch(update_configs),
         )
+        .route("/scripts", get(get_scripts))
+        .route("/scripts/logs", get(get_script_logs))
         .route("/metrics", get(get_metrics))
         .route(
             "/traffic",
@@ -751,6 +799,17 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         // Listeners (read-only list)
         .route("/listeners", get(get_listeners));
+    #[cfg(feature = "tailscale")]
+    let api = api
+        // Tailscale / Headscale control & status
+        .route("/tailscale", get(tailscale::list_nodes))
+        .route("/tailscale/{name}", get(tailscale::get_node))
+        .route("/tailscale/{name}/login", post(tailscale::login_node))
+        .route("/tailscale/{name}/logout", post(tailscale::logout_node))
+        .route("/tailscale/{name}/exit-node", put(tailscale::put_exit_node))
+        .route("/tailscale/{name}/ping", post(tailscale::ping_peer));
+    #[cfg(feature = "http-capture")]
+    let api = api.merge(crate::capture::router(state.has_secret()));
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(
@@ -1330,6 +1389,11 @@ struct ConfigResponse {
     ipv6: bool,
     #[serde(rename = "unified-delay")]
     unified_delay: bool,
+    /// Top-level `health-check-lazy` default (`true` when unset) — inherited by
+    /// checkable proxy groups and proxy-provider health checks that omit `lazy`.
+    /// PUT-only: providers bake `health_check.lazy` and `ProviderUsage` at build.
+    #[serde(rename = "health-check-lazy")]
+    health_check_lazy: bool,
     /// `sniffer.enable`, under mihomo's name for it.
     sniffing: bool,
     #[serde(rename = "skip-auth-prefixes")]
@@ -1418,6 +1482,7 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         ipv6: meow_config::effective_ipv6(raw.ipv6),
         // The live setting, as mihomo reports `UnifiedDelay.Load()`.
         unified_delay: meow_proxy::health::unified_delay(),
+        health_check_lazy: meow_config::effective_health_check_lazy(raw.health_check_lazy),
         // The field echoes the committed config's intent: `sniffer.enable`
         // when the block is present — an explicit block wins over the
         // deprecated `tproxy-sni` alias even without an `enable:` key
@@ -2434,11 +2499,13 @@ async fn apply_raw_to_tunnel(
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
         state.tunnel.direct_policy_cell(),
+        Arc::clone(state.tunnel.tailscale_registry()),
         None,
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let meow_config::RebuildResult {
+        https,
         proxies,
         rules,
         sub_rules,
@@ -2447,6 +2514,7 @@ async fn apply_raw_to_tunnel(
         proxy_providers,
         prefetched_payloads,
         dropped_providers,
+        tailscale_nodes,
     } = result;
     if let Some(missing) = expected_groups
         .iter()
@@ -2500,6 +2568,7 @@ async fn apply_raw_to_tunnel(
     Ok((
         PendingPublish {
             routing: Some(PendingRouting {
+                https,
                 proxies,
                 rules,
                 sub_rules,
@@ -2517,6 +2586,7 @@ async fn apply_raw_to_tunnel(
                 store_selected: meow_config::resolve_profile(&raw).store_selected,
                 strict: raw.strict.unwrap_or(false),
                 raw_proxy_providers: raw.proxy_providers,
+                tailscale_nodes,
                 install: RouteInstall::KeepTrackedTcp,
             }),
             dns,
@@ -3268,6 +3338,14 @@ pub fn install_resolver_everywhere(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    if shutdown_requested() {
+        return;
+    }
+    let previous = tunnel.resolver();
+    // Claim persistence for the incoming generation before retiring the old
+    // one: on a shared path the old store then sees it is no longer owner and
+    // cannot overwrite the new snapshot from its debounce task or Drop.
+    dns.resolver.activate_fake_ip_persistence();
     tunnel.set_resolver(Arc::clone(&dns.resolver), dns.enabled);
 
     // Bind the dns-outbound indirection to the tunnel's live slot
@@ -3299,6 +3377,13 @@ pub fn install_resolver_everywhere(
             resolver: Arc::clone(&dns.resolver),
             enabled: dns.enabled,
         };
+    }
+
+    // Swap every consumer (including the live DNS listener slot) before
+    // freezing/retiring the old generation so concurrent queries never see a
+    // frozen old pool while still pointing at it.
+    if !Arc::ptr_eq(&previous, &dns.resolver) {
+        previous.retire_replaced_fake_ip(Some(dns.resolver.as_ref()));
     }
 }
 
@@ -3388,6 +3473,9 @@ pub fn install_dns_publish(
     dns: &meow_config::DnsConfig,
     plan: DnsListenPlan,
 ) {
+    if shutdown_requested() {
+        return;
+    }
     install_resolver_everywhere(tunnel, dns_server, dns);
     match plan {
         DnsListenPlan::Keep => {
@@ -3416,6 +3504,7 @@ pub fn install_dns_publish(
             }
         }
         DnsListenPlan::Bound(bound, slot) => {
+            let shutdown = bound.shutdown_handle();
             let socket = bound.socket_weak();
             let task = tokio::spawn(async move {
                 if let Err(e) = bound.run().await {
@@ -3427,6 +3516,7 @@ pub fn install_dns_publish(
                 task,
                 resolver_slot: slot,
                 socket: Some(socket),
+                shutdown: Some(shutdown),
             });
             if let Some(old) = old {
                 retire_dns_listener(old);
@@ -3450,6 +3540,9 @@ pub async fn publish_dns(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    if shutdown_requested() {
+        return;
+    }
     let plan = plan_dns_listen(dns_server, dns).await;
     install_dns_publish(tunnel, dns_server, dns, plan);
 }
@@ -3473,6 +3566,7 @@ async fn rebuild_from_raw_runtime_async(
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meow_dns::DnsOutboundCell,
     direct_policy: meow_common::DirectPolicyCell,
+    tailscale_registry: Arc<meow_common::TailscaleRegistry>,
     rule_admission_override: Option<meow_config::RuleAdmissionOverride>,
 ) -> Result<meow_config::RebuildResult, anyhow::Error> {
     // The error stays typed across the boundary: the PUT handler downcasts
@@ -3485,17 +3579,19 @@ async fn rebuild_from_raw_runtime_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            meow_config::rebuild_from_raw_runtime_with_policy(
-                &raw,
-                Some(&resolver_slot),
-                &providers,
-                cache_dir.as_deref(),
-                &provider_dialer_registry,
-                &selection,
-                &provider_dns_cell,
-                Some(&direct_policy),
-                rule_admission_override,
-            )
+            meow_common::with_tailscale_registry_scope(&tailscale_registry, || {
+                meow_config::rebuild_from_raw_runtime_with_policy(
+                    &raw,
+                    Some(&resolver_slot),
+                    &providers,
+                    cache_dir.as_deref(),
+                    &provider_dialer_registry,
+                    &selection,
+                    &provider_dns_cell,
+                    Some(&direct_policy),
+                    rule_admission_override,
+                )
+            })
         })
     })
     .await
@@ -3507,6 +3603,7 @@ mod delay;
 mod observability;
 mod providers;
 mod subscriptions;
+pub mod tailscale;
 #[cfg(test)]
 mod tests;
 

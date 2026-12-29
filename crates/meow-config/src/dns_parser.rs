@@ -75,7 +75,12 @@ async fn parse_dns_with_system_hosts(
             }
             let hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
             let use_hosts = raw.dns.as_ref().and_then(|d| d.use_hosts).unwrap_or(true);
-            let resolver = Resolver::new_system(hosts, use_hosts, crate::effective_ipv6(raw.ipv6));
+            let dns_ipv6 = raw
+                .dns
+                .as_ref()
+                .and_then(|d| d.ipv6)
+                .unwrap_or_else(|| crate::effective_ipv6(raw.ipv6));
+            let resolver = Resolver::new_system(hosts, use_hosts, dns_ipv6);
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
                 // Disabled is published on the generation itself: a
@@ -95,6 +100,7 @@ async fn parse_dns_with_system_hosts(
     let exclusive = dns.nameserver_policy_exclusive.unwrap_or(true);
     let use_hosts = dns.use_hosts.unwrap_or(true);
     let use_system_hosts = dns.use_system_hosts.unwrap_or(true);
+    let dns_ipv6 = dns.ipv6.unwrap_or_else(|| crate::effective_ipv6(raw.ipv6));
 
     // mihomo `prefer-h3`: applied to every `https://` entry before parsing,
     // so an entry that spells its own `?h3=` keeps the last word.
@@ -173,6 +179,39 @@ async fn parse_dns_with_system_hosts(
                 "dns.prefer-h3 / '?h3=' asks for DNS over HTTP/3, which requires a build \
                  with the 'dns-quic' feature; this binary was built without it"
             );
+        }
+    }
+
+    let ts_lists = [
+        &main_urls[..],
+        &fallback_urls[..],
+        &default_ns_urls[..],
+        &proxy_ns_urls[..],
+        &direct_ns_urls[..],
+        &parsed_main_policy_entries[..],
+        &parsed_proxy_policy_entries[..],
+    ];
+    for list in ts_lists {
+        for entry in list {
+            if let meow_dns::NameServerUrl::Tailscale { node } = &entry.url {
+                #[cfg(not(feature = "tailscale"))]
+                anyhow::bail!(
+                    "ts nameserver '{node}' requires a build with the 'tailscale' feature; \
+                     this binary was built without it"
+                );
+                #[cfg(feature = "tailscale")]
+                if proxy_registry.contains_key("DIRECT") {
+                    match proxy_registry.get(node.as_str()) {
+                        Some(p) if p.adapter_type() == meow_common::AdapterType::Tailscale => {}
+                        Some(_) => anyhow::bail!(
+                            "ts nameserver references '{node}', which is not a `type: tailscale` proxy"
+                        ),
+                        None => anyhow::bail!(
+                            "ts nameserver references unknown Tailscale node '{node}'"
+                        ),
+                    }
+                }
+            }
         }
     }
 
@@ -411,7 +450,7 @@ async fn parse_dns_with_system_hosts(
             DnsMode::Normal,
             Arc::clone(&hosts),
             use_hosts,
-            crate::effective_ipv6(raw.ipv6),
+            dns_ipv6,
             proxy_policy,
             None,
             proxy_registry,
@@ -527,7 +566,7 @@ async fn parse_dns_with_system_hosts(
             DnsMode::Normal,
             Arc::clone(&hosts),
             use_hosts,
-            crate::effective_ipv6(raw.ipv6),
+            dns_ipv6,
             direct_policy,
             None,
             proxy_registry,
@@ -561,7 +600,7 @@ async fn parse_dns_with_system_hosts(
         mode,
         hosts,
         use_hosts,
-        crate::effective_ipv6(raw.ipv6),
+        dns_ipv6,
         policy,
         fallback_filter,
         proxy_registry,
@@ -586,7 +625,7 @@ async fn parse_dns_with_system_hosts(
             let prefix: ipnet::Ipv6Net = range.parse().map_err(|e| {
                 anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
             })?;
-            if !crate::effective_ipv6(raw.ipv6) {
+            if !dns_ipv6 {
                 warn!(
                     "dns.fake-ip-range6 is set but 'ipv6' is disabled — the \
                      pool installs yet AAAA queries never consult it"
@@ -853,10 +892,12 @@ async fn install_fakeip(
         None => {
             let store: Arc<dyn Store> = match wanted_store_path {
                 Some(path) => {
-                    let p = FileStore::open_async(path.clone()).await.map_err(|e| {
-                        let disp = path.display();
-                        anyhow::anyhow!("cannot open fakeip store {disp}: {e}")
-                    })?;
+                    let p = FileStore::open_deferred_async(path.clone())
+                        .await
+                        .map_err(|e| {
+                            let disp = path.display();
+                            anyhow::anyhow!("cannot open fakeip store {disp}: {e}")
+                        })?;
                     Arc::new(p)
                 }
                 None => {
@@ -1064,8 +1105,16 @@ fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, 
     servers
         .iter()
         .map(|s| {
-            NameServerEntry::parse(s)
-                .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}': {e}"))
+            let entry = NameServerEntry::parse(s)
+                .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}': {e}"))?;
+            if !cfg!(feature = "tailscale")
+                && matches!(entry.url, NameServerUrl::Tailscale { .. })
+            {
+                anyhow::bail!(
+                    "failed to parse nameserver '{s}': ts nameserver requires the 'tailscale' feature"
+                );
+            }
+            Ok(entry)
         })
         .collect()
 }
@@ -1507,7 +1556,12 @@ fn build_policy_bootstrap_clients(
         .iter()
         .filter(|entry| entry.proxy.is_none())
         .filter(|entry| entry.url.needs_bootstrap().is_none())
-        .filter(|entry| !matches!(entry.url, NameServerUrl::RCode { .. }))
+        .filter(|entry| {
+            !matches!(
+                entry.url,
+                NameServerUrl::RCode { .. } | NameServerUrl::Tailscale { .. }
+            )
+        })
         .map(|entry| Resolver::build_single_resolver(&entry.url, &empty_resolved))
         .collect()
 }
@@ -1604,7 +1658,12 @@ async fn build_policy_resolvers(
                     // Fail closed: an unproxied client here would silently
                     // dial a `respect-rules` upstream direct, which is the
                     // one thing the flag must never do.
-                    None if respect_rules && entry.url != NameServerUrl::System => {
+                    None if respect_rules
+                        && !matches!(
+                            entry.url,
+                            NameServerUrl::System | NameServerUrl::Tailscale { .. }
+                        ) =>
+                    {
                         rule_routed = true;
                         Some(
                             proxy_registry
@@ -1688,7 +1747,9 @@ fn apply_respect_rules(entries: Vec<NameServerEntry>) -> Vec<NameServerEntry> {
             if entry.proxy.is_none()
                 && !matches!(
                     entry.url,
-                    NameServerUrl::System | NameServerUrl::RCode { .. }
+                    NameServerUrl::System
+                        | NameServerUrl::RCode { .. }
+                        | NameServerUrl::Tailscale { .. }
                 )
             {
                 entry.proxy = Some(meow_dns::RESPECT_RULES_PROXY.to_string());
@@ -1864,12 +1925,11 @@ fn build_fallback_filter(
         }
     }
 
-    // Attempt to load GeoIP MMDB for the geoip gate.
+    // Attempt to load GeoIP MMDB for the geoip gate (bounded regular-file read).
     let geoip_reader = if geoip {
         let mmdb_path =
             explicit_mmdb_path.map_or_else(crate::default_geoip_path, std::path::PathBuf::from);
-        match std::fs::read(&mmdb_path)
-            .map_err(|e| format!("{e}"))
+        match read_mmdb_bounded(&mmdb_path)
             .and_then(|b| maxminddb::Reader::from_source(b).map_err(|e| format!("{e}")))
         {
             Ok(reader) => Some(Arc::new(reader)),
@@ -1897,6 +1957,33 @@ fn build_fallback_filter(
         domain,
         geoip_reader,
     })
+}
+
+const MAX_MMDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn read_mmdb_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    let file = opts.open(path).map_err(|e| format!("{e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > MAX_MMDB_FILE_BYTES {
+        return Err(format!("MMDB file exceeds {MAX_MMDB_FILE_BYTES} bytes"));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_MMDB_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{e}"))?;
+    if buf.len() as u64 > MAX_MMDB_FILE_BYTES {
+        return Err(format!("MMDB file exceeds {MAX_MMDB_FILE_BYTES} bytes"));
+    }
+    Ok(buf)
 }
 
 /// Build the hosts trie from top-level mihomo-compatible `hosts:` entries.
@@ -2506,11 +2593,11 @@ mod tests {
                 .resolver
                 .fakeip_pool_over(range)
                 .expect("both address-family pools must be installed");
-            let ip = pool.lookup("dual.example");
+            let ip = pool.lookup("dual.example").unwrap();
             assert_eq!(pool.look_back(ip).as_deref(), Some("dual.example"));
             let carried = next.resolver.fakeip_pool_over(range).unwrap();
             assert!(Arc::ptr_eq(&pool, &carried));
-            assert_eq!(carried.lookup("dual.example"), ip);
+            assert_eq!(carried.lookup("dual.example").unwrap(), ip);
         }
     }
 
@@ -2644,7 +2731,7 @@ mod tests {
         .unwrap();
         let range: ipnet::IpNet = "198.18.0.1/16".parse().unwrap();
         let old_pool = cfg.resolver.fakeip_pool_over(range).unwrap();
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
         assert_eq!(old_pool.look_back(ip).as_deref(), Some("a.example"));
 
         // Reload with a different nameserver: same fake-ip range → the
@@ -2669,8 +2756,8 @@ mod tests {
         assert_eq!(new_pool.look_back(ip).as_deref(), Some("a.example"));
         // Cursor carried too: the next allocation must not reissue
         // a.example's address.
-        assert_ne!(new_pool.lookup("b.example"), ip);
-        assert_eq!(new_pool.lookup("a.example"), ip);
+        assert_ne!(new_pool.lookup("b.example").unwrap(), ip);
+        assert_eq!(new_pool.lookup("a.example").unwrap(), ip);
     }
 
     /// Same reload, but the fake-ip range changed: a fresh pool must be
@@ -2698,7 +2785,7 @@ mod tests {
             .resolver
             .fakeip_pool_over("198.18.0.1/16".parse().unwrap())
             .unwrap();
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
 
         let raw2: RawConfig = serde_saphyr::from_str(&yaml("198.19.0.1/16")).unwrap();
         let cfg2 = parse_dns(
@@ -2802,7 +2889,7 @@ mod tests {
         .unwrap();
         let old_pool = cfg.resolver.fakeip_pool_over(range).unwrap();
         assert!(old_pool.is_persistent());
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
 
         // persist → persist: same pool object — no second FileStore
         // opened on fakeip-v4.json.
@@ -2871,7 +2958,7 @@ mod tests {
             .resolver
             .fakeip_pool_over("198.18.0.0/16".parse().unwrap())
             .unwrap();
-        let ip = pool_v4.lookup("a.example");
+        let ip = pool_v4.lookup("a.example").unwrap();
 
         // Same network+prefix, different spelling → same pool object.
         let raw2: RawConfig = serde_saphyr::from_str(&yaml("198.18.0.0/16")).unwrap();
@@ -2930,12 +3017,83 @@ mod tests {
         .unwrap();
         let v6: ipnet::IpNet = "fc00::/64".parse().unwrap();
         let pool_v6 = cfg4.resolver.fakeip_pool_over(v6).unwrap();
-        assert!(matches!(pool_v6.lookup("a.example"), IpAddr::V6(_)));
+        assert!(matches!(pool_v6.lookup("a.example"), Some(IpAddr::V6(_))));
         assert!(
             cfg4.resolver
                 .fakeip_pool_over("198.18.0.0/15".parse().unwrap())
                 .is_none(),
             "a v6-range resolver must not expose a v4 pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn fakeip_reload_range_change_old_generation_cannot_overwrite_new_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_v16: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  store-fake-ip: true\n  nameserver:\n    - 1.1.1.1\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw_v16,
+            None,
+            Some(dir.path()),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let pool16 = cfg
+            .resolver
+            .fakeip_pool_over("198.18.0.1/16".parse().unwrap())
+            .unwrap();
+        let old_ip = pool16.lookup("old.test").unwrap();
+        assert!(old_ip.to_string().starts_with("198.18."));
+
+        // Reload changes the range: the new generation opens the same
+        // fakeip-v4.json file while the old resolver (held by startup Config)
+        // is still alive.
+        let raw_v15: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.0/15\n  store-fake-ip: true\n  nameserver:\n    - 1.1.1.1\n",
+        )
+        .unwrap();
+        let cfg2 = parse_dns(
+            &raw_v15,
+            None,
+            Some(dir.path()),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            Some(cfg.resolver.as_ref()),
+        )
+        .await
+        .unwrap();
+        let pool15 = cfg2
+            .resolver
+            .fakeip_pool_over("198.18.0.0/15".parse().unwrap())
+            .unwrap();
+        assert!(!Arc::ptr_eq(&pool16, &pool15));
+
+        // Commit: activate new ownership, then retire old generation (as
+        // install_resolver_everywhere does), mutate and persist new snapshot.
+        cfg2.resolver.activate_fake_ip_persistence();
+        cfg.resolver
+            .retire_replaced_fake_ip(Some(cfg2.resolver.as_ref()));
+        let new_ip = pool15.lookup("new.test").unwrap();
+        assert!(new_ip.to_string().starts_with("198.18."));
+        cfg2.resolver.shutdown_fake_ip().unwrap();
+
+        // Dropping old generation last must not overwrite the new file.
+        drop(cfg);
+        drop(cfg2);
+        let path = dir.path().join("fakeip-v4.json");
+        let snap: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(snap["entries"].get("new.test").is_some());
+        assert!(
+            snap["entries"].get("old.test").is_none(),
+            "old generation overwrote the new snapshot: {snap}"
         );
     }
 
@@ -2963,7 +3121,7 @@ mod tests {
         .await
         .unwrap();
         let old_pool = cfg.resolver.fakeip_pool_over(range).unwrap();
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
         let path_a = dir_a.path().join("fakeip-v4.json");
         assert_eq!(old_pool.store_path(), Some(path_a.as_path()));
 
@@ -3020,7 +3178,7 @@ mod tests {
         .await
         .unwrap();
         let old_pool = cfg.resolver.fakeip_pool_over(range).unwrap();
-        let ip = old_pool.lookup("a.example");
+        let ip = old_pool.lookup("a.example").unwrap();
 
         // Same file, spelled via a `sub/..` indirection: lexical paths
         // differ, canonical paths are equal → reuse, one writer.

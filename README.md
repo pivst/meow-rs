@@ -22,6 +22,7 @@ meow-rs is the engine of the meow apps:
 - **Shadowsocks** -- TCP and UDP relay, AEAD, AEAD-2022 and stream ciphers, plus built-in SIP003 plugins (`simple-obfs`, `v2ray-plugin`, `gost-plugin`, `shadow-tls`, `restls`, `jls`, `kcptun`, `ech-tls-tunnel`)
 - **Trojan** -- TLS 1.2/1.3 (BoringSSL), raw TCP and WebSocket (WSS) transports, native UDP relay, SNI, optional skip-cert-verify
 - **Hysteria2** -- QUIC-based TCP and UDP relay, Salamander and Gecko obfs, port hopping, down bandwidth auth hint, SNI, skip-cert-verify, and certificate pinning
+- **TUIC** -- TUIC v5 outbound over QUIC on the same vendored BoringSSL (`uuid` + `password`, TLS 1.3 exporter auth, TCP, UDP in `native`/`quic`/`udp-over-stream` v2, 0-RTT, heartbeat; `tuic` feature, in `full`, not `minimal`) — see [docs/tuic.md](docs/tuic.md)
 - **VLESS** -- Plain VLESS, XTLS-Vision, REALITY, and post-quantum Encryption (`mlkem768x25519plus`); TLS, WebSocket, gRPC, H2, and HTTPUpgrade transports
 - **VMess** -- AEAD VMess outbound with TCP/WebSocket transports
 - **HTTP** -- HTTP CONNECT outbound proxy with optional TLS and basic auth
@@ -29,6 +30,7 @@ meow-rs is the engine of the meow apps:
 - **Snell** -- v3/v4/v5/v6 TCP, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5); v4–v6 connection reuse; v6 `default` / `unshaped` / `unsafe-raw` modes
 - **AnyTLS** -- AnyTLS outbound plus `listeners: type: anytls` server inbound (v1/v2 sessions, multi-user, multi-address bind, UDP-over-TCP v2; `anytls`/`listener-anytls` features, both in the `full` bundle, so the release binaries include them)
 - **WireGuard** -- Userspace WireGuard client (vendored `boringtun` Noise over `smoltcp`, Cloudflare WARP `reserved`, TCP and UDP, plus `listeners: type: wireguard` server inbound; `wireguard`/`listener-wireguard` features, in `full`, not `minimal`)
+- **Tailscale** -- Self-contained pure-Rust Tailscale & Headscale mesh peer (`type: tailscale` outbound + inline `inbound: true` or `listeners: type: tailscale` responder, TS2021 control plane, Magicsock DISCO direct UDP + DERP v2 relay, MagicDNS/Split-DNS, `TAILSCALE` rule; `tailscale`/`listener-tailscale` features, in `full`, not `minimal`) — see [docs/specs/tailscale.md](docs/specs/tailscale.md)
 - **Cloudflare WARP MASQUE** -- `type: masque` outbound: HTTP/3 `cf-connect-ip`, QUIC DATAGRAM inner IP carriage, mutual-TLS client key plus server SPKI pin, TCP and optional UDP through the embedded smoltcp stack (`masque` feature, in `full`, not `minimal`)
 - **TrustTunnel** -- Opt-in HTTP/2 (`trusttunnel`) and HTTP/3 (`trusttunnel-h3`) client outbound (not in `full` or `minimal` by default; see [docs/specs/proxy-trusttunnel.md](docs/specs/proxy-trusttunnel.md))
 - **Direct / Reject / Rematch / DNS** -- Direct dial, connection drop (`REJECT` / `REJECT-DROP`), `type: rematch` multi-pass rule routing, and `type: dns` in-process resolver leaf
@@ -37,6 +39,70 @@ meow-rs is the engine of the meow apps:
 - **ECH (Encrypted Client Hello)** -- DNS-based ECH config fetching from HTTPS/SVCB records; BoringSSL backend (`boring-tls` feature)
 - **uTLS Fingerprinting** -- Chrome, Firefox, Safari, iOS, Android, Edge profiles to bypass TLS fingerprint detection
 - **BoringSSL** is the single crypto library for the whole app. Every proxy handshake, health check, DoT/DoH upstream, internal HTTP(S) fetch (uTLS fingerprints and ECH included), and the Hysteria2 QUIC transport link one vendored BoringSSL. rustls is not used at runtime at all
+
+### Modules (surge compatible), MITM and HTTP Capture
+
+The default `full` build loads Surge modules, applies rules and header rewrites, and runs `http-request` and `http-response` scripts. Linux uses QuickJS-NG. macOS and iOS use JavaScriptCore. For a build with rules, MITM and rewrites only, use `--no-default-features --features minimal,surge-module-core`. Add `http-capture` to that feature list for the recorder.
+
+List trusted HTTP(S) module URLs in one array. Meow applies their rules in order before the profile's own rules and refreshes each module every 24 hours.
+
+```yaml
+module: ["https://example.org/first.sgmodule", "https://example.org/second.sgmodule"]
+```
+
+For HTTPS, set `mitm.ca-p12` to the Base64-encoded PKCS#12 containing your CA certificate and private key. Set `mitm.ca-passphrase` to its passphrase. Both are strings, so you can copy the values from a Surge profile. Keep the profile private and trust the public CA certificate on the test client.
+
+Meow terminates TLS for matching hosts, verifies the origin certificate and processes HTTP/1.1. The first matching hostname wins, so put exclusions before wildcards.
+
+```yaml
+mixed-port: 7890
+external-controller: 127.0.0.1:9090
+secret: "replace-with-a-random-controller-secret"
+mitm:
+  # Uncomment and fill in both strings to use an existing CA.
+  # ca-p12: "<Base64 PKCS#12>"
+  # ca-passphrase: "<passphrase>"
+  hostname: [api.example.org]
+script:
+  - 'reply = type=http-response, pattern=^https://api\.example\.org/probe, script-path=reply.js, requires-body=true'
+rules: [ "MATCH,DIRECT" ]
+```
+
+Use `meow` and `meow-cli` from the same release. For a new CA, leave both fields commented out as shown above. `generate` writes both strings directly into the profile. Reload the profile after generation. If you already configured a CA, start with `install`.
+
+```sh
+meow-cli -f ./config.yaml mitm generate
+meow-cli -f ./config.yaml mitm install
+```
+
+Installation trusts the CA for the current user on macOS and Windows, and system-wide on supported Linux distributions. To trust it for a single test, use `meow-cli -f ./config.yaml mitm export meow.crt` and pass `--cacert meow.crt` to curl. [Profile paths and trust stores](website/guide/meow-cli.md#mitm-certificates)
+
+For a JSON test endpoint, put this `reply.js` next to the profile. Replace `api.example.org` in the profile and commands with your test host.
+
+```js
+const data = JSON.parse($response.body);
+data.probe = "verified";
+$done({body: JSON.stringify(data)});
+```
+
+**HTTP Capture** starts off. Set a non-empty controller `secret`, then open **HTTP Capture** in the built-in dashboard or use the CLI. Plain HTTP through the HTTP or mixed proxy needs only the listener and authenticated controller. HTTPS capture requires an existing MITM match. Inspect the original request, the request sent upstream, the origin response and the response after scripts. Use the request ID to find the corresponding script event.
+
+```sh
+meow-cli script list
+meow-cli capture start --host api.example.org --keyword /probe
+# Send the test request through the mixed proxy from a client that trusts the CA.
+curl --http1.1 --proxy http://127.0.0.1:7890 https://api.example.org/probe
+meow-cli capture stop
+meow-cli capture list
+meow-cli capture show 0
+meow-cli script logs
+meow-cli capture export > probe.ndjson
+meow-cli capture clear
+```
+
+Defaults are 180 seconds, 100 requests, an 8 MiB session budget (4 MiB on iOS) and 64 KiB per body preview. Use `--body-bytes 0` for headers only. Common credentials and cookies are redacted. URLs, other headers and bodies can contain secrets. Sessions stay in memory until cleared, replaced or the daemon exits. Run `meow-cli capture save` before clearing to keep a stopped session on disk. The archive holds the five most recent saves.
+
+See [Surge configuration and script APIs](docs/specs/surge-modules.md) and [HTTP Capture limits, storage and API](docs/specs/surge-modules.md#http-capture).
 
 ### Proxy Groups
 - **Selector** -- Manual proxy selection via REST API or web UI
@@ -147,6 +213,7 @@ Logic composition rules (`AND`, `OR`, `NOT`) are also supported for combining co
 - **TUN / Wintun** -- L3 inbound (top-level `tun:` or named `listeners: type: tun`). On Windows this is a [Wintun](https://www.wintun.net/) adapter and is the transparent-proxy path; official Windows zips ship `wintun.dll` beside `meow.exe`, and the binary also embeds a copy to extract if the sidecar is missing
 - **Shadowsocks** -- `listeners: type: shadowsocks` server inbound (TCP and UDP; `listener-shadowsocks` feature, in `full`, not `minimal`). See [docs/ss-listener.md](docs/ss-listener.md)
 - **WireGuard** -- `listeners: type: wireguard` multi-peer responder inbound (`listener-wireguard` feature, in `full`, not `minimal`). See [docs/specs/proxy-wireguard-server.md](docs/specs/proxy-wireguard-server.md)
+- **Tailscale** -- `listeners: type: tailscale` (or `inbound: true` on `proxies: type: tailscale`) userspace AnyIP responder inbound (`listener-tailscale` feature, in `full`, not `minimal`). See [docs/specs/tailscale.md](docs/specs/tailscale.md)
 - **AnyTLS** -- mihomo-compatible `type: anytls` server inbound (TLS via BoringSSL or explicit `allow-insecure` plaintext opt-in, multi-user `users:`, comma-separated multi-address `listen`, UDP-over-TCP v2 through the rules engine). See [docs/specs/listener-anytls.md](docs/specs/listener-anytls.md)
 - **VLESS Vision** -- `listeners: type: vless` server inbound terminating `xtls-rprx-vision` (TCP + XUDP) over TLS 1.3 or REALITY v2 (`listener-vless` feature, in `full`, not `minimal`). See [docs/specs/listener-vless.md](docs/specs/listener-vless.md)
 
@@ -169,6 +236,7 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 
 - **Overview** -- Mode selector, listening ports, live traffic stats
 - **Proxies** -- Click-to-switch selector groups, view all proxy group members
+- **HTTP Capture** -- Filter by host and URL, inspect headers and body previews, compare script changes, export NDJSON and manage saved sessions
 - **Subscriptions** -- Add/refresh/delete Clash YAML subscription URLs (auto-cached to disk)
 - **Proxy Groups** -- Create/edit/delete selector, url-test, fallback groups
 - **Rules** -- Add/delete/reorder rules with drag-and-drop, search/filter
@@ -198,6 +266,13 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 | `/rules/reorder` | POST | Reorder rules |
 | `/connections` | GET/DELETE | Active TCP and UDP connections (GET also supports WS upgrade) |
 | `/connections/{id}` | GET/DELETE | Get a connection with its notes, or close it |
+| `/scripts`, `/scripts/logs` | GET | Active HTTP hooks and recent MITM/script diagnostics |
+| `/capture` | GET/POST | Inspect or start an HTTP capture session |
+| `/capture/{id}/stop`, `/capture/{id}/save` | POST | Freeze or archive a session |
+| `/capture/{id}/{index}` | GET | Inspect one exchange |
+| `/capture/{id}` | DELETE | Clear the current session |
+| `/capture/saved`, `/capture/saved/{id}`, `/capture/saved/{id}/{index}` | GET | List archives, inspect a saved session or read one entry |
+| `/capture/saved/{id}` | DELETE | Delete a saved session |
 | `/configs` | GET/PATCH/PUT | Get config, patch live settings, or reload config |
 | `/traffic` | GET | Upload/download statistics (also supports WS upgrade) |
 | `/traffic/ledger` | GET/DELETE | Persistent per-day traffic totals by host, policy, and interface (or clear) |
@@ -235,7 +310,7 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 
 ## Benchmarks
 
-Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm64, macOS 15.8.3, loopback `127.0.0.1`). Both binaries use the same direct-mode benchmark config with a mixed listener on port 17890; the DNS workload uses the matching fake-IP config on UDP port 15353. Direct and proxied tables report the median of three runs from commit `fc409e84` (`meow-rs` 0.32.0); the server-inbound table reports three alternating rounds (`meow→mihomo` / `mihomo→meow`, 1,500 latency iterations per row). Reproduce with `bash bench.sh` (auto-downloads the latest Go mihomo release).
+Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm64, macOS 15.8.3, loopback `127.0.0.1`). Both binaries use the same direct-mode benchmark config with a mixed listener on port 17890; the DNS workload uses the matching fake-IP config on UDP port 15353. The direct table reports the median of three runs from commit `fc409e84` (`meow-rs` 0.32.0); the server-inbound table reports three alternating rounds (`meow→mihomo` / `mihomo→meow`, 1,500 latency iterations per row). Reproduce with `bash bench.sh` (auto-downloads the latest Go mihomo release).
 
 ### Direct (`mode: direct`) and DNS
 
@@ -254,19 +329,47 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 | DNS QPS (50% cache hit) | 35,145 | **43,886** | **+25%** |
 | DNS p99 latency | 47 µs | **41 µs** | **−13%** |
 
-### Proxied outbound (`SOCKS5 → VLESS → sing-box 1.13.13`)
+### Proxied outbound (`SOCKS5 → VLESS → sing-box 1.14.11`)
 
-| Metric | mihomo (Go) v1.19.35 | meow-rs v0.32.0 | Delta |
+| Metric | mihomo (Go) v1.19.36 | meow-rs v0.34.0 | Delta |
 |--------|----------------------|-----------------|-------|
-| RSS idle | 30.0 MB | **12.3 MB** | **−59%** |
-| RSS under load (peak) | 44.5 MB | **24.1 MB** | **−46%** |
-| TCP throughput, 64 MB×1 | 45.72 Gbps | **48.26 Gbps** | **+6%** |
-| TCP throughput, 1 MB×10 | 31.84 Gbps | 30.02 Gbps | −6% |
-| TCP throughput, 4 KB×10000 | 1.27 Gbps | 1.22 Gbps | −4% |
-| Latency p50 (connect + 1 B echo) | 202 µs | 203 µs | +1% |
-| Latency p95 | 224 µs | 224 µs | 0% |
-| Latency p99 | 248 µs | **237 µs** | **−4%** |
-| Connections/sec (10 s, concurrency 64) | 312 /s | **502 /s** | **+61%** |
+| RSS idle | 32.9 MB | **11.0 MB** | **−66%** |
+| RSS under load (peak) | 46.8 MB | **21.9 MB** | **−53%** |
+| TCP throughput, 64 MB×1 | 48.18 Gbps | **50.67 Gbps** | **+5%** |
+| TCP throughput, 1 MB×10 | 28.83 Gbps | 25.08 Gbps | −13% |
+| TCP throughput, 4 KB×10000 | 1.28 Gbps | 1.22 Gbps | −5% |
+| Latency p50 (connect + 1 B echo) | 198 µs | 202 µs | +2% |
+| Latency p95 | 223 µs | 226 µs | +1% |
+| Latency p99 | 324 µs | **260 µs** | **−20%** |
+| Connections/sec (10 s, concurrency 64) | 266 /s | **313 /s** | **+18%** |
+
+### Proxied outbound (`SOCKS5 → WireGuard → sing-box 1.14.11`)
+
+| Metric | mihomo (Go) v1.19.36 | meow-rs v0.34.0 | Delta |
+|--------|----------------------|-----------------|-------|
+| RSS idle | 36.6 MB | **12.2 MB** | **−67%** |
+| RSS under load (peak) | 204.2 MB | **40.3 MB** | **−80%** |
+| TCP throughput, 64 MB×1 | 2.00 Gbps | **2.70 Gbps** | **+35%** |
+| TCP throughput, 1 MB×10 | 1.93 Gbps | **2.35 Gbps** | **+21%** |
+| TCP throughput, 4 KB×10000 | 0.54 Gbps | 0.50 Gbps | −7% |
+| Latency p50 (connect + 1 B echo) | 286 µs | **278 µs** | **−3%** |
+| Latency p95 | 318 µs | **306 µs** | **−4%** |
+| Latency p99 | 365 µs | **321 µs** | **−12%** |
+| Connections/sec (10 s, concurrency 64) | 574 /s | **919 /s** | **+60%** |
+
+### Proxied outbound (`SOCKS5 → Tailscale → tailscaled 1.106.7`)
+
+| Metric | mihomo (Go) v1.19.36 | meow-rs v0.34.0 | Delta |
+|--------|----------------------|-----------------|-------|
+| RSS idle | 46.1 MB | **14.1 MB** | **−69%** |
+| RSS under load (peak) | 203.4 MB | **35.6 MB** | **−83%** |
+| TCP throughput, 64 MB×1 | 1.50 Gbps | **2.39 Gbps** | **+59%** |
+| TCP throughput, 1 MB×10 | 1.43 Gbps | **2.34 Gbps** | **+64%** |
+| TCP throughput, 4 KB×10000 | 0.46 Gbps | 0.44 Gbps | −5% |
+| Latency p50 (connect + 1 B echo) | 268 µs | 270 µs | +1% |
+| Latency p95 | 370 µs | **334 µs** | **−10%** |
+| Latency p99 | 492 µs | **479 µs** | **−3%** |
+| Connections/sec (10 s, concurrency 64) | 573 /s | **801 /s** | **+40%** |
 
 ### Server inbound (`meow→meow` vs `mihomo→mihomo`)
 
@@ -282,8 +385,12 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 | SS over AnyTLS | Latency p50 / p99 | 269 µs / 447 µs | 276 µs / **310 µs** | +2% / **−31%** |
 | SS over VLESS Vision + REALITY | Throughput (64 MB×1) | 13.78 Gbps | **24.05 Gbps** | **+75%** |
 | SS over VLESS Vision + REALITY | Latency p50 / p99 | 852 µs / 1,244 µs | **696 µs / 773 µs** | **−18%** / **−38%** |
+| WireGuard | Throughput (64 MB×1) | — | **4.08 Gbps** | — |
+| WireGuard | Latency p50 / p99 | — | **273 µs / 323 µs** | — |
+| Tailscale | Throughput (64 MB×1) | — | **2.70 Gbps** | — |
+| Tailscale | Latency p50 / p99 | — | **350 µs / 406 µs** | — |
 
-The optional proxied-outbound leg requires `sing-box`; the standalone idle, steady-state, and config-reload legs write separate JSON artifacts under `target/bench/`. Numbers vary with host load, so treat these as a current snapshot rather than a release gate. Loopback bulk-transfer throughput measures per-proxy CPU overhead, not real-network throughput. For the full methodology, three-run-median protocol, and workload definitions (W1–W5), see [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) and [docs/benchmarks/index.md](docs/benchmarks/index.md).
+The optional proxied-outbound leg requires `sing-box`; the standalone idle, steady-state, and config-reload legs write separate JSON artifacts under `target/bench/`. All three proxied-outbound tables (three-run medians on the same host) and the WireGuard / Tailscale server-inbound rows (three rounds, 1,500 pooled latency iterations per row) compare `meow-rs v0.34.0` against `mihomo v1.19.36` (`with_gvisor`), using `sing-box 1.14.11` for VLESS and WireGuard (MTU 1420) and official `tailscaled 1.106.7` (`--tun=userspace-networking`, direct UDP) for Tailscale; upstream `mihomo` does not implement `wireguard` or `tailscale` server inbounds (`—`). Numbers vary with host load, so treat these as a current snapshot rather than a release gate. Loopback bulk-transfer throughput measures per-proxy CPU overhead, not real-network throughput. For the full methodology, three-run-median protocol, and workload definitions (W1–W5), see [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) and [docs/benchmarks/index.md](docs/benchmarks/index.md).
 
 The [#746 throughput follow-up](docs/benchmarks/tcp-throughput-746.md) fixes transport stalls in the benchmark endpoints and records repeated, interleaved comparisons of the two short-transfer workloads.
 
@@ -301,7 +408,7 @@ flowchart TD
     outbounds --> remote["Remote server / DIRECT"]
 ```
 
-17 workspace crates with clear separation of concerns:
+20 workspace crates with clear separation of concerns:
 
 | Crate | Purpose |
 |-------|---------|
@@ -314,6 +421,9 @@ flowchart TD
 | `meow-transport` | Composable stream transports — BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, H2, HTTPUpgrade |
 | `meow-proxy` | Proxy protocol implementations and groups |
 | `meow-rules` | Rule matching engine and parser |
+| `meow-module` | Surge module and script declaration parser |
+| `meow-quickjs` | QuickJS-NG engine and Rust bindings for Linux scripts |
+| `meow-http` | Host-scoped HTTPS MITM, header rewrites, script hooks and HTTP capture |
 | `meow-dns` | DNS resolver, cache, DNS snooping, FakeIP, DoH/DoT/DoQ, UDP/TCP server |
 | `meow-tunnel` | Core routing, TCP/UDP relay, compiled rule IR dispatch, statistics |
 | `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/Redir/TUN + feature-gated SS/WireGuard/AnyTLS/VLESS) |

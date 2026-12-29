@@ -2,19 +2,32 @@
 name: meow-cli
 description: Inspect and control a running meow (meow-rs, the Rust mihomo / Clash Meta kernel) from the shell with meow-cli. Use when the user asks why traffic goes where it goes, which node a proxy group uses, to switch a group's node or the routing mode, to look at or close connections, to test node delays, to query or flush DNS, to update providers or subscriptions, to read the logbook or follow the log, or to reload the config.
 license: MIT
-compatibility: Needs the meow-cli binary and a running meow with external-controller set.
+compatibility: Controller commands need a running meow with external-controller. Local certificate and script tests use the sibling meow executable.
 ---
 
 # meow-cli
 
 `meow-cli` talks to a running meow over its REST API (the `external-controller`).
-It never starts or stops meow; every command is one or a few HTTP requests.
+Local MITM CA commands and script tests also work offline.
 `meow-cli --help` and `meow-cli <command> --help` list every option.
 
 If `meow-cli` is not on PATH, use the one that ships with this skill, two
 directories above its folder: `<dir>/meow-cli` (`meow-cli.exe` on Windows)
 beside `<dir>/skills/meow-cli/`. The folder may be a link; go up from its
 real path (`cd <folder> && pwd -P`), not from the link.
+
+## Local MITM certificate
+
+Use the trusted local profile and the same path spelling and home directory as the daemon.
+Generate writes the Base64 PKCS#12 and passphrase directly to `mitm.ca-p12` and `mitm.ca-passphrase`.
+Keep the profile and its backup private. Reload the edited profile.
+Only install when the user asks to change local trust. The public PEM can also be used with curl.
+
+```bash
+meow-cli -f ./config.yaml mitm generate
+meow-cli -f config.yaml mitm -d /etc/meow export meow.crt
+meow-cli -f ./config.yaml mitm install
+```
 
 ## Connecting
 
@@ -83,11 +96,18 @@ meow-cli dns query example.com --type AAAA
 meow-cli dns cache --search example --limit 20
 meow-cli provider list               # proxy and rule providers, usage and expiry
 meow-cli subscription list
+meow-cli script list                 # active HTTP hooks in policy order per phase
+meow-cli script logs                 # recent MITM and script results
+meow-cli script logs --follow        # poll the current policy every second
+meow-cli script test reply.js --input fixture.json  # trusted files, local sibling meow, can issue HTTP calls
 meow-cli logbook                     # notable engine events, newest first
 meow-cli logbook --level warning --limit 20
 meow-cli logbook --kind config       # config.reload, config.change
 meow-cli stats                       # bytes each proxy carried since meow started
 meow-cli listeners
+meow-cli tailscale status            # Tailscale nodes: state, IPs, DERP, peer counts
+meow-cli tailscale status ts-office  # one node's details, auth URL and peer table
+meow-cli tailscale ping ts-office 100.64.0.2
 meow-cli log --level warning --count 50   # follow the log; --count makes it stop
 meow-cli traffic --count 5                # one sample per second
 ```
@@ -104,6 +124,25 @@ Text output puts names last, so names with CJK or emoji do not break the
 columns. In `conn list` the route reads from the rule's target to the node that
 dials: `Proxy > Auto > HK 01`. `delay` shows `-` before a first successful
 test and `down` for a node that failed its last one.
+
+### HTTP Capture
+
+Use a controller with a secret and a full build. Start only for the requested traffic. HTTPS needs an existing MITM match. URLs and bodies can contain private data. The session stays in memory until replaced or cleared. Saving to disk is explicit. Use the UUID from `capture saved` for the saved-session examples.
+
+```sh
+meow-cli capture start --host api.example.org --keyword /probe --seconds 180 --limit 100 --max-bytes 8388608 --body-bytes 65536
+meow-cli capture list
+meow-cli capture stop
+meow-cli capture show 0
+meow-cli capture export
+meow-cli capture save
+meow-cli capture saved
+meow-cli capture list --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meow-cli capture show 0 --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meow-cli capture export --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meow-cli capture clear
+meow-cli capture clear --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+```
 
 ### Answering "why does this go there?"
 
@@ -183,6 +222,10 @@ meow-cli reload /etc/meow/config.yaml
 meow-cli reload --force              # only when the user asks for it, see below
 meow-cli log-level debug
 meow-cli tun on
+meow-cli tailscale login ts-office
+meow-cli tailscale exit-node ts-office exit-us
+meow-cli tailscale exit-node ts-office --clear
+meow-cli tailscale logout ts-office
 meow-cli logbook clear
 ```
 

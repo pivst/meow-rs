@@ -2360,6 +2360,7 @@ impl MasqueDriver {
                 label: "masque",
                 name: self.wire.name.clone(),
                 tcp_socket_buf: self.tcp_socket_buf,
+                tcp_tx_socket_buf: None,
                 inner_mtu: freeze.effective_mtu,
                 src_v4: src_v4.map(Into::into),
                 src_v6: src_v6.map(Into::into),
@@ -2955,17 +2956,23 @@ impl MasqueDriver {
                         }
                         Err(e) => {
                             let observed_at = StdInstant::now();
+                            let write_cause = self.wire.socket.write_terminal_cause(observed_at);
+                            if write_cause.is_none()
+                                && crate::dialer::is_transient_udp_recv_error(&e)
+                            {
+                                debug!(
+                                    "masque {}: transient UDP recv error ignored ({e})",
+                                    self.wire.name
+                                );
+                                continue;
+                            }
                             // A terminal write-pump failure kills the read
                             // side by construction, so a read error observed
                             // while that evidence exists is the teardown's
                             // synthetic artifact: the terminal verdict must
                             // carry the pump's original errno and its own
                             // observation instant, not the provoked close.
-                            let (cause, cause_at) = self
-                                .wire
-                                .socket
-                                .write_terminal_cause(observed_at)
-                                .unwrap_or((e, observed_at));
+                            let (cause, cause_at) = write_cause.unwrap_or((e, observed_at));
                             self.verdict.commit_fatal_io_terminal(
                                 &cause,
                                 cause_at,

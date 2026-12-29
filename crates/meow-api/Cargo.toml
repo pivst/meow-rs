@@ -9,6 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
+http-capture = ["meow-common/http-capture", "meow-tunnel/http-capture"]
 default = ["api-tls"]
 # The `external-controller-tls` HTTPS endpoint: BoringSSL acceptor +
 # handshake driver plus axum's `http2` so ALPN-negotiated `h2` actually
@@ -17,6 +18,8 @@ default = ["api-tls"]
 # startup path warns that it is not compiled into this build.
 api-tls = ["dep:boring", "dep:tokio-boring", "dep:socket2", "axum/http2"]
 listener-tun = ["meow-listener/listener-tun"]
+tailscale = ["meow-common/tailscale", "meow-tunnel/tailscale"]
+listener-tailscale = ["tailscale", "meow-listener/listener-tailscale"]
 # Runtime `POST /upgrade/ui` dashboard download + unzip (forwarded from
 # meow-app `full`; excluded from `minimal` per ADR-0007 size caps).
 external-ui-download = ["meow-config/external-ui-download"]
@@ -60,15 +63,6 @@ tokio-boring = { workspace = true, optional = true }
 # `geteuid` for the unix-socket stale-reclaim ownership check (issue #974);
 # linux's rlimit probe rides the same dep.
 libc = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-# `external-controller-pipe` installs a per-owner SDDL security descriptor
-# on every pipe instance (issue #974).
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { workspace = true }

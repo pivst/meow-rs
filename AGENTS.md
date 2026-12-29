@@ -6,6 +6,13 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It provides rule-based tunneling with support for multiple proxy protocols (Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject), transparent proxy (nftables/pf) and TUN, DNS with snooping/FakeIP/DoH/DoT/DoQ, and a REST API for runtime control. Licensed under MIT.
 
+## Commit Scope
+
+Use `module` as the Conventional Commits scope for changes to Meow's module system.
+Meow uses the Surge Module format for compatibility with the Surge ecosystem.
+
+For example, write `fix(module): handle script timeouts`. Avoid `fix(surge)`.
+
 ## Build Commands
 
 ```bash
@@ -144,7 +151,7 @@ Listeners (HTTP/SOCKS5/Mixed/TProxy/TUN/WireGuard/AnyTLS/VLESS)
 
 ### Workspace Crates
 
-The workspace has 17 crates:
+The workspace has 20 crates:
 
 | Crate | Purpose |
 |-------|---------|
@@ -155,11 +162,14 @@ The workspace has 17 crates:
 | `meow-wireguard` | Vendored `boringtun` fork (Noise handshake + packet framing) over workspace RustCrypto |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard outbound and inbound listeners |
 | `meow-transport` | Composable stream transports — BoringSSL TLS/ECH/uTLS, REALITY, WebSocket, gRPC, HTTP/2, HTTP Upgrade |
-| `meow-proxy` | Proxy protocol adapters (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject) and groups (Selector, URLTest, Fallback, LoadBalance, Relay) |
-| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, GeoSite, ASN, process, logic composition) |
+| `meow-proxy` | Proxy protocol adapters (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, Tailscale, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject) and groups (Selector, URLTest, Fallback, LoadBalance, Relay) |
+| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, GeoSite, ASN, Tailscale, process, logic composition) |
+| `meow-module` | Surge module and script declaration parser |
+| `meow-quickjs` | Vendored QuickJS-NG engine and Rust standard-library wrapper for Linux script hooks |
+| `meow-http` | Host-scoped HTTPS processing, header rewrites and HTTP hooks (QuickJS-NG on Linux, JavaScriptCore on macOS and iOS) |
 | `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), FakeIP, DoH/DoT/DoQ, UDP/TCP server |
 | `meow-tunnel` | Core routing engine: TCP/UDP relay, compiled rule IR dispatch, connection statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/Redir, plus feature-gated TUN, Shadowsocks, WireGuard, AnyTLS, and VLESS Vision/REALITY server inbounds) |
+| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/Redir, plus feature-gated TUN, Shadowsocks, WireGuard, Tailscale, AnyTLS, and VLESS Vision/REALITY server inbounds) |
 | `meow-config` | YAML configuration parsing, validation, subscriptions, and proxy/rule providers |
 | `meow-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query, and embedded UI |
 | `meow-app` | Daemon entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API |

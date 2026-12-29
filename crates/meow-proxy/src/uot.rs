@@ -1,26 +1,64 @@
-//! Shared `uot.AddrParser` per-packet address headers — the datagram
-//! framing inside a UDP-over-TCP stream, used by both the anytls uot
-//! reader and kcptun's legacy `sp.udp-over-tcp.arpa` relay.
-//!
-//! Per-packet layout (both directions):
-//!
-//! ```text
-//! | ATYP | Address | Port  |
-//! | u8   | var     | u16be |
-//! ```
-//!
-//! ATYP is the uot family table (NOT the SOCKS5 one): 0=IPv4, 1=IPv6,
-//! 2=len-prefixed domain.
+//! `uot.AddrParser` per-packet layout: `ATYP(u8) | Addr(var) | Port(u16be)` (ATYP 0/1/2 is UoT's table, not SOCKS5).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use meow_common::error::{MeowError, Result};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// `uot.AddrParser` address-family bytes — every **per-packet** header.
 pub(crate) const UOT_ATYP_IPV4: u8 = 0x00;
 pub(crate) const UOT_ATYP_IPV6: u8 = 0x01;
 pub(crate) const UOT_ATYP_DOMAIN: u8 = 0x02;
+
+/// SOCKS5 address-family bytes — the **one-shot UoT request** header only
+/// (the per-packet header uses the uot family table above).
+#[cfg(any(feature = "anytls", feature = "tuic"))]
+pub(crate) const SOCKS5_ATYP_IPV4: u8 = 0x01;
+#[cfg(any(feature = "anytls", feature = "tuic"))]
+pub(crate) const SOCKS5_ATYP_DOMAIN: u8 = 0x03;
+#[cfg(any(feature = "anytls", feature = "tuic"))]
+pub(crate) const SOCKS5_ATYP_IPV6: u8 = 0x04;
+
+/// Encode the one-shot UoT bind request: `isConnect = 0` followed by the
+/// session's nominal destination in SOCKS5 form. Shared by AnyTLS and TUIC
+/// `udp-over-stream` (both target `sp.v2.udp-over-tcp.arpa`). In non-connect
+/// mode the server ignores this address (it routes per packet), but upstream
+/// still sends it and its serializer rejects an empty address, so mirror
+/// mihomo and send the resolved destination — falling back to the hostname
+/// when the metadata has no IP yet.
+#[cfg(any(feature = "anytls", feature = "tuic"))]
+pub(crate) fn encode_uot_bind_request(metadata: &meow_common::Metadata) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(24);
+    buf.push(0); // isConnect = false
+    match metadata.dst_ip {
+        Some(IpAddr::V4(v4)) => {
+            buf.push(SOCKS5_ATYP_IPV4);
+            buf.extend_from_slice(&v4.octets());
+        }
+        Some(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => {
+                buf.push(SOCKS5_ATYP_IPV4);
+                buf.extend_from_slice(&v4.octets());
+            }
+            None => {
+                buf.push(SOCKS5_ATYP_IPV6);
+                buf.extend_from_slice(&v6.octets());
+            }
+        },
+        None => {
+            let host = metadata.host.as_bytes();
+            if host.is_empty() || host.len() > 255 {
+                buf.push(SOCKS5_ATYP_IPV4);
+                buf.extend_from_slice(&Ipv4Addr::UNSPECIFIED.octets());
+            } else {
+                buf.push(SOCKS5_ATYP_DOMAIN);
+                buf.push(host.len() as u8);
+                buf.extend_from_slice(host);
+            }
+        }
+    }
+    buf.extend_from_slice(&metadata.dst_port.to_be_bytes());
+    buf
+}
 
 /// Append a per-packet uot address header (`uot.AddrParser` bytes).
 pub(crate) fn encode_uot_addr(buf: &mut Vec<u8>, addr: &SocketAddr) {
@@ -29,9 +67,7 @@ pub(crate) fn encode_uot_addr(buf: &mut Vec<u8>, addr: &SocketAddr) {
             buf.push(UOT_ATYP_IPV4);
             buf.extend_from_slice(&v4.octets());
         }
-        // Upstream unmaps before serializing, so a `::ffff:a.b.c.d` peer goes
-        // out as plain IPv4 rather than as an IPv6 address the server would
-        // then have to unmap itself.
+        // Unmap ::ffff:0:0/96 to IPv4 before serializing to match upstream.
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => {
                 buf.push(UOT_ATYP_IPV4);
@@ -46,14 +82,8 @@ pub(crate) fn encode_uot_addr(buf: &mut Vec<u8>, addr: &SocketAddr) {
     buf.extend_from_slice(&addr.port().to_be_bytes());
 }
 
-/// Append a per-packet uot domain address header — the form a chained
-/// `UdpTarget::Name` stamps so the server resolves the name (issue #657).
-/// `host` must be ≤255 bytes (the length prefix is a u8).
-///
-/// Only the opt-in `anytls` adapter writes the domain form — kcptun's UoT
-/// target is always the `SocketAddr` magic — so without the feature this
-/// serializer has no production caller and would trip `-D warnings`.
-#[cfg(any(feature = "anytls", test))]
+/// Encodes a domain target (`host.len() <= 255`); anytls and TUIC emit it.
+#[cfg(any(feature = "anytls", feature = "tuic", test))]
 pub(crate) fn encode_uot_addr_domain(buf: &mut Vec<u8>, host: &str, port: u16) {
     let host_bytes = host.as_bytes();
     debug_assert!(
@@ -66,11 +96,7 @@ pub(crate) fn encode_uot_addr_domain(buf: &mut Vec<u8>, host: &str, port: u16) {
     buf.extend_from_slice(&port.to_be_bytes());
 }
 
-/// Read a per-packet uot address header.
-///
-/// Domain-form replies are best-effort, matching `trojan.rs`: an IP literal is
-/// parsed, anything else degrades to `0.0.0.0:<port>`. Servers echo the IP
-/// form here — the FQDN branch exists because the serializer allows it.
+/// Non-IP domain replies degrade to `0.0.0.0:<port>`, matching `trojan.rs`.
 pub(crate) async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SocketAddr> {
     let mut atyp = [0u8; 1];
     reader.read_exact(&mut atyp).await.map_err(MeowError::Io)?;
@@ -115,10 +141,7 @@ pub(crate) async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
     Ok(SocketAddr::new(ip, u16::from_be_bytes(port)))
 }
 
-/// Read a u16-length-prefixed UoT datagram payload into `buf`, draining any
-/// excess bytes through a fixed stack scratch buffer so an undersized caller
-/// buffer truncates one datagram without desynchronizing the stream or
-/// allocating up to 64 KiB on the heap (issue #621).
+/// Drains oversized payloads in a `#[cold]` helper so the async future stays small.
 pub(crate) async fn read_uot_payload<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
@@ -136,19 +159,28 @@ pub(crate) async fn read_uot_payload<R: AsyncRead + Unpin>(
             .await
             .map_err(MeowError::Io)?;
     }
-    let mut remaining = length - to_copy;
+    let remaining = length - to_copy;
     if remaining > 0 {
-        let mut sink = [0u8; 8192];
-        while remaining > 0 {
-            let chunk = remaining.min(sink.len());
-            reader
-                .read_exact(&mut sink[..chunk])
-                .await
-                .map_err(MeowError::Io)?;
-            remaining -= chunk;
-        }
+        drain_uot_excess(reader, remaining).await?;
     }
     Ok(to_copy)
+}
+
+#[cold]
+async fn drain_uot_excess<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut remaining: usize,
+) -> Result<()> {
+    let mut sink = vec![0u8; remaining.min(8192)];
+    while remaining > 0 {
+        let chunk = remaining.min(sink.len());
+        reader
+            .read_exact(&mut sink[..chunk])
+            .await
+            .map_err(MeowError::Io)?;
+        remaining -= chunk;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -166,7 +198,6 @@ mod tests {
         assert_eq!(buf[0], UOT_ATYP_IPV6);
         assert_eq!(buf.len(), 1 + 16 + 2);
 
-        // v4-mapped peers are unmapped, as upstream does before serializing.
         let mut buf = Vec::new();
         encode_uot_addr(&mut buf, &"[::ffff:1.2.3.4]:80".parse().unwrap());
         assert_eq!(buf, vec![UOT_ATYP_IPV4, 1, 2, 3, 4, 0, 80]);
@@ -183,9 +214,6 @@ mod tests {
         }
     }
 
-    /// The domain write form (`UdpTarget::Name`, issue #657) round-trips
-    /// through the parser's FQDN branch — which degrades a non-literal to
-    /// `0.0.0.0:<port>` — and an IP-literal host survives as an address.
     #[tokio::test]
     async fn encode_uot_addr_domain_wire_layout() {
         let mut buf = Vec::new();
@@ -198,7 +226,6 @@ mod tests {
         assert_eq!(&buf[2..15], b"back.internal");
         assert_eq!(&buf[15..], &8388u16.to_be_bytes());
 
-        // Parser accepts the form (degrades non-literal to unspecified+port).
         let mut reader: &[u8] = &buf;
         assert_eq!(
             read_uot_addr(&mut reader).await.unwrap(),
@@ -215,8 +242,6 @@ mod tests {
         );
     }
 
-    /// Domain-form replies degrade to `0.0.0.0:<port>` unless the "domain" is
-    /// an IP literal — same best-effort rule as `trojan.rs`.
     #[tokio::test]
     async fn read_uot_addr_handles_domain_form() {
         let mut wire = vec![UOT_ATYP_DOMAIN, 11];
@@ -245,5 +270,17 @@ mod tests {
             panic!("unknown address family must error");
         };
         assert!(err.to_string().contains("unknown address type"), "{err}");
+    }
+
+    #[test]
+    fn read_uot_payload_future_does_not_embed_8kib_drain_buffer() {
+        let mut slice: &[u8] = &[];
+        let mut buf = [0u8; 64];
+        let fut = read_uot_payload(&mut slice, &mut buf);
+        assert!(
+            std::mem::size_of_val(&fut) < 1024,
+            "read_uot_payload future is {} bytes (must not embed an 8 KiB stack buffer)",
+            std::mem::size_of_val(&fut)
+        );
     }
 }

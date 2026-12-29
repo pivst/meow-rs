@@ -37,7 +37,10 @@ use meow_common::{
 };
 
 use crate::certificate_pin::parse_cert_pin;
-use crate::uot::{encode_uot_addr, encode_uot_addr_domain, read_uot_addr, read_uot_payload};
+use crate::uot::{
+    encode_uot_addr, encode_uot_addr_domain, encode_uot_bind_request, read_uot_addr,
+    read_uot_payload,
+};
 
 /// Optional TLS settings using mihomo's AnyTLS field names and defaults.
 #[derive(Debug, Clone, Default)]
@@ -595,6 +598,9 @@ impl AsyncWrite for AnytlsConn {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // AnyTLS has no write-only half-close frame; emit Command::Fin (and
+        // return pooled sessions to idle) here so tunnel relays tear down
+        // immediately instead of pinning slots for RELAY_HALF_CLOSE_LINGER.
         if let Some(poll) = self.guard.poll_shutdown_pooled(cx) {
             return poll;
         }
@@ -729,58 +735,16 @@ impl ConnWriteHalf for AnytlsWriteHalf {
 // upstream: sing `common/uot/{protocol,conn,server}.go`,
 // mihomo `adapter/outbound/anytls.go: ListenPacketContext`
 
-/// SOCKS5 address-family bytes — the **request** header only.
-const SOCKS5_ATYP_IPV4: u8 = 0x01;
-const SOCKS5_ATYP_DOMAIN: u8 = 0x03;
-const SOCKS5_ATYP_IPV6: u8 = 0x04;
-
 /// One anytls data frame carries a `u16` length, so a datagram plus its uot
 /// header must fit in 64 KiB. The largest possible IPv6 header is
 /// ATYP(1) + addr(16) + port(2) + length(2) = 21 bytes, which still leaves
 /// room for a maximum-size (65507-byte) UDP payload.
-const MAX_UOT_FRAME: usize = u16::MAX as usize;
+const MAX_UOT_FRAME: usize = anytls_rs::session::writer::MAX_FRAME_PAYLOAD;
 
-/// Encode the one-shot uot request: `isConnect = 0` followed by the session's
-/// nominal destination in SOCKS5 form. In non-connect mode the server ignores
-/// this address (it routes per packet), but upstream still sends it and its
-/// serializer rejects an empty address, so mirror mihomo and send the
-/// resolved destination — falling back to the hostname when the metadata has
-/// no IP yet.
+/// The one-shot UoT bind request shared with the TUIC `udp-over-stream`
+/// adapter (see [`encode_uot_bind_request`]).
 fn encode_uot_request(metadata: &Metadata) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(24);
-    buf.push(0); // isConnect = false
-    match metadata.dst_ip {
-        Some(IpAddr::V4(v4)) => {
-            buf.push(SOCKS5_ATYP_IPV4);
-            buf.extend_from_slice(&v4.octets());
-        }
-        Some(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
-            Some(v4) => {
-                buf.push(SOCKS5_ATYP_IPV4);
-                buf.extend_from_slice(&v4.octets());
-            }
-            None => {
-                buf.push(SOCKS5_ATYP_IPV6);
-                buf.extend_from_slice(&v6.octets());
-            }
-        },
-        None => {
-            // No resolved IP: send the hostname, truncated to the 255-byte
-            // ceiling the length prefix allows. An empty host degrades to
-            // 0.0.0.0 rather than an unencodable address.
-            let host = metadata.host.as_bytes();
-            if host.is_empty() || host.len() > 255 {
-                buf.push(SOCKS5_ATYP_IPV4);
-                buf.extend_from_slice(&Ipv4Addr::UNSPECIFIED.octets());
-            } else {
-                buf.push(SOCKS5_ATYP_DOMAIN);
-                buf.push(host.len() as u8);
-                buf.extend_from_slice(host);
-            }
-        }
-    }
-    buf.extend_from_slice(&metadata.dst_port.to_be_bytes());
-    buf
+    encode_uot_bind_request(metadata)
 }
 
 /// UDP-over-AnyTLS packet connection.
@@ -879,20 +843,16 @@ impl ProxyPacketConn for AnytlsPacketConn {
             None => encode_uot_addr(&mut frame, addr),
         }
         let Ok(length) = u16::try_from(buf.len()) else {
-            return Err(MeowError::Proxy(format!(
-                "anytls udp: packet too large ({} > {})",
-                buf.len(),
-                u16::MAX
+            return Err(MeowError::Io(meow_common::per_packet_payload_budget_error(
+                "anytls udp: packet too large",
             )));
         };
         frame.extend_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(buf);
 
-        // The AnyTLS frame header is a u16 too; reject oversized datagrams.
         if frame.len() > MAX_UOT_FRAME {
-            return Err(MeowError::Proxy(format!(
-                "anytls udp: framed packet too large ({} > {MAX_UOT_FRAME})",
-                frame.len()
+            return Err(MeowError::Io(meow_common::per_packet_payload_budget_error(
+                "anytls udp: framed packet too large",
             )));
         }
 
@@ -1066,7 +1026,7 @@ fn install_anytls_bridges() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::uot::UOT_ATYP_IPV4;
+    use crate::uot::{SOCKS5_ATYP_DOMAIN, SOCKS5_ATYP_IPV4, SOCKS5_ATYP_IPV6, UOT_ATYP_IPV4};
     use anytls_rs::protocol::{Command, HEADER_OVERHEAD_SIZE};
     use meow_common::Network;
     use std::time::Duration;
@@ -1411,6 +1371,70 @@ mod tests {
         })
         .await
         .expect("second packet Drop must return the same session");
+    }
+
+    #[tokio::test]
+    async fn anytls_conn_poll_shutdown_returns_pooled_session_before_drop() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut client = AnytlsClient::new(
+            "password",
+            "anytls.test:443".to_string(),
+            Arc::new(PacketPlainTls),
+            PaddingFactory::default(),
+        );
+        client.set_transport_dialer(Arc::new(PacketPoolDialer {
+            dials: Arc::clone(&dials),
+        }));
+        let pooled = client
+            .create_proxy_stream(("example.com".to_string(), 443))
+            .await
+            .unwrap();
+        let mut conn = AnytlsConn::from_pooled(pooled);
+        tokio::time::timeout(Duration::from_secs(2), conn.shutdown())
+            .await
+            .expect("poll_shutdown must complete without waiting for Drop")
+            .unwrap();
+        assert_eq!(
+            client.session_pool_counts(),
+            (1, 1),
+            "poll_shutdown must return the pooled session to idle while conn is still alive"
+        );
+
+        let pooled2 = client
+            .create_proxy_stream(("example.com".to_string(), 443))
+            .await
+            .unwrap();
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "next dial must reuse the pooled session returned by poll_shutdown"
+        );
+        drop(conn);
+        drop(AnytlsConn::from_pooled(pooled2));
+    }
+
+    #[tokio::test]
+    async fn anytls_split_write_half_poll_shutdown_sends_fin_while_read_half_alive() {
+        let (session, mut peer) = test_session().await;
+        let (stream, _) = session.open_stream().await.unwrap();
+        let id = stream.id();
+        assert_eq!(wire_frame(&mut peer).await.0, Command::Syn);
+
+        let conn = AnytlsConn::new(stream, Arc::clone(&session));
+        let (read_half, mut write_half) = Box::new(conn).into_split().expect("AnytlsConn splits");
+
+        tokio::time::timeout(Duration::from_secs(2), write_half.shutdown())
+            .await
+            .expect("split write-half shutdown must not hang")
+            .unwrap();
+        let (cmd, fin_id, _) = tokio::time::timeout(Duration::from_secs(2), wire_frame(&mut peer))
+            .await
+            .expect("peer must receive Command::Fin while read_half is still alive");
+        assert_eq!(cmd, Command::Fin);
+        assert_eq!(fin_id, id);
+
+        drop(write_half);
+        drop(read_half);
     }
 
     /// Push one data frame into the session from the peer end.

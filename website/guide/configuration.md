@@ -16,7 +16,7 @@ Use it as a pre-flight check.
 | `port` | u16 | — | HTTP proxy listen port (shorthand) |
 | `socks-port` | u16 | — | SOCKS5 proxy listen port (shorthand) |
 | `mixed-port` | u16 | — | Mixed HTTP + SOCKS5 listen port (shorthand) |
-| `tproxy-port` | u16 | — | Transparent proxy listen port (binds `127.0.0.1`) |
+| `tproxy-port` | u16 | — | Transparent proxy listen port (Linux: real TCP TPROXY, bound per `bind-address`/`allow-lan`; macOS: managed pf REDIRECT, binds `127.0.0.1`) |
 | `bind-address` | string | `127.0.0.1` | Default bind address for listeners |
 | `allow-lan` | bool | `false` | Accept connections from non-loopback addresses |
 | `allow-inbound-loopback` | bool | `false` | Allow non-local inbound clients to dial host loopback, `0.0.0.0/8`, link-local, and cloud IMDS (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) via `DIRECT` (`PUT`/`PATCH /configs` live) |
@@ -42,6 +42,7 @@ Use it as a pre-flight check.
 | `routing-mark` | u32 | — | Linux `SO_MARK` for transparent-proxy loop avoidance |
 | `global-client-fingerprint` | string | — | Default uTLS ClientHello profile for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint` (`chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `random`, …; node value wins, an omitted/empty node value inherits the global, `none` opts out). Baked into adapters at parse — changes ride a full config load |
 | `global-ua` | string | `clash.meta/<version>` | `User-Agent` on internal HTTP fetches (providers, subscriptions, geodata, external-ui) and latency probes; `""` clears, `PATCH /configs` applies live |
+| `health-check-lazy` | bool | `true` | Default `lazy` setting for checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` `health-check` blocks that omit `lazy` (per-group / per-provider `lazy` wins). Set `false` to restore eager probing globally (`PUT /configs` hot-reloads live) |
 | `max-connections` | usize | `256` | Global cap on concurrent inbound connections (`0` = unlimited); inherited by the TUN listener |
 | `tcp-keepalive` | bool | `true` | `SO_KEEPALIVE` on every accepted inbound socket (listener-startup snapshot) |
 | `tcp-keepalive-idle` | u64 (s) | `300` | Socket silence before the first keepalive probe (`1`–`32767`) |
@@ -92,9 +93,11 @@ HTTP vs SOCKS5 from the first byte.
 
 - Listeners bind to `bind-address` (default `127.0.0.1`). Set `allow-lan: true` and a
   non-loopback `bind-address` (e.g. `0.0.0.0`) to accept LAN clients.
-- `tproxy-port` always binds `127.0.0.1`. For a LAN **gateway** you must declare the
-  TProxy listener explicitly with a non-loopback `listen`. See
-  [Transparent Proxy](./transparent-proxy).
+- On Linux `tproxy-port` is a real TCP TPROXY inbound bound like the other
+  shorthands (`bind-address`/`allow-lan`); rules are owned by the deployer. For
+  the managed output-chain REDIRECT, or for a LAN **gateway**, declare the
+  TProxy listener explicitly (see [Transparent Proxy](./transparent-proxy)).
+  On macOS `tproxy-port` binds `127.0.0.1` with the managed pf redirect.
 
 For multiple or finer-grained listeners, use the [`listeners`](./listeners) array.
 

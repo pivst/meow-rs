@@ -7,7 +7,6 @@ use smol_str::SmolStr;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::{DialFailureTracker, UsageTracker};
 
@@ -198,12 +197,13 @@ impl LoadBalanceGroup {
     /// observe a member death or a provider-slot swap between passes and
     /// shift the pick or yield `None` for one dial (issue #621).
     fn pick(&self, metadata: &Metadata, udp_only: bool, advance: bool) -> Option<Arc<dyn Proxy>> {
-        self.pick_excluding(metadata, udp_only, advance, &[])
+        let members = self.member_proxies().unwrap_or_default();
+        self.pick_from(&members, metadata, udp_only, advance, &|_| false)
     }
 
     /// The TCP pick, or for a `dialer-proxy` front hop the strategy's pick
     /// among the members not blocked for its target. With every eligible
-    /// member blocked, the plain pick stands (see `front_hop_pick`).
+    /// member blocked, the plain pick stands.
     fn pick_for(
         &self,
         metadata: &Metadata,
@@ -212,28 +212,26 @@ impl LoadBalanceGroup {
         let Some(target) = super::front_hop_target(&self.chain_health, metadata, advance) else {
             return self.pick(metadata, false, advance).map(|p| (p, None));
         };
-        let blocked = self.chain_health.blocked(&target);
-        let pick = if blocked.is_empty() {
-            None
-        } else {
-            self.pick_excluding(metadata, false, advance, &blocked)
-        };
-        let pick = pick.or_else(|| self.pick(metadata, false, advance))?;
+        let members = self.member_proxies().unwrap_or_default();
+        let pick = self
+            .chain_health
+            .with_blocked_check(&target, |is_blocked| {
+                self.pick_from(&members, metadata, false, advance, is_blocked)
+                    .or_else(|| self.pick_from(&members, metadata, false, advance, &|_| false))
+            })?;
         Some((pick, Some(target)))
     }
 
-    /// [`Self::pick`] over the eligible members not named in `blocked`.
-    fn pick_excluding(
+    /// [`Self::pick`] over `members`, excluding those rejected by `is_blocked`.
+    fn pick_from(
         &self,
+        members: &[Arc<dyn Proxy>],
         metadata: &Metadata,
         udp_only: bool,
         advance: bool,
-        blocked: &[(SmolStr, Duration)],
+        is_blocked: &dyn Fn(&str) -> bool,
     ) -> Option<Arc<dyn Proxy>> {
-        let usable = |p: &Arc<dyn Proxy>| {
-            self.eligible(p, udp_only) && !blocked.iter().any(|(name, _)| name == p.name())
-        };
-        let members = self.member_proxies().unwrap_or_default();
+        let usable = |p: &Arc<dyn Proxy>| self.eligible(p, udp_only) && !is_blocked(p.name());
         match self.strategy {
             LbStrategy::RoundRobin => {
                 // Evaluate eligibility once: a health flag can flip between
@@ -393,25 +391,28 @@ impl ProxyAdapter for LoadBalanceGroup {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        self.usage.touch_user_traffic(metadata);
-        let (proxy, front_hop) = self
-            .pick_for(metadata, true)
-            .ok_or(MeowError::NoProxyAvailable)?;
-        if let Some(target) = &front_hop {
-            super::note_front_hop_member(&self.chain_health, target, &proxy);
-        }
-        let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        let conn = attempt.run(proxy.dial_tcp(metadata)).await?;
-        Ok(match front_hop {
-            Some(target) => {
-                super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
+        self.usage
+            .touch_user_traffic(metadata, self.dial_failures.probe_wake());
+        let Some((proxy, front_hop)) = self.pick_for(metadata, true) else {
+            if self.any_member(|_| true) {
+                self.dial_failures.wake_probe();
             }
-            None => conn,
-        })
+            return Err(MeowError::NoProxyAvailable);
+        };
+        super::dial_group_member_tcp(
+            &self.name,
+            &self.dial_failures,
+            &self.chain_health,
+            &proxy,
+            front_hop,
+            metadata,
+        )
+        .await
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        self.usage.touch_user_traffic(metadata);
+        self.usage
+            .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         // An empty UDP pick with alive members is a capability refusal
         // (nothing alive can carry UDP), not an availability failure —
         // keep the class exempt from dead-marking like a leaf's refusal.
@@ -424,6 +425,9 @@ impl ProxyAdapter for LoadBalanceGroup {
                         self.name
                     ))
                 } else {
+                    if self.any_member(|_| true) {
+                        self.dial_failures.wake_probe();
+                    }
                     MeowError::NoProxyAvailable
                 }
             })?;
@@ -433,7 +437,8 @@ impl ProxyAdapter for LoadBalanceGroup {
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
         if touch {
-            self.usage.touch_user_traffic(metadata);
+            self.usage
+                .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         }
         // Peek the same member space the upcoming dial uses: UDP flows pick
         // from UDP-capable members only (upstream LB does not filter by UDP,
@@ -535,6 +540,14 @@ impl Proxy for LoadBalanceGroup {
 
     fn chain_health(&self) -> Option<&Arc<ChainHealth>> {
         Some(&self.chain_health)
+    }
+
+    fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        Some(self.dial_failures.probe_wake())
+    }
+
+    fn set_lazy_wake(&self, armed: bool) {
+        self.usage.set_wake(armed);
     }
 }
 
@@ -1623,5 +1636,44 @@ mod tests {
         assert!(!g.alive() && !g.alive_for_url("https://x"));
         g.health().record_delay(50);
         assert!(g.alive());
+    }
+
+    #[tokio::test]
+    async fn all_dead_dial_tcp_and_udp_signal_probe_wake_on_no_proxy_available() {
+        fn has_permit(notify: &tokio::sync::Notify) -> bool {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let fut = notify.notified();
+            tokio::pin!(fut);
+            std::future::Future::poll(fut, &mut cx).is_ready()
+        }
+
+        let a = MockProxy::new("a");
+        a.set_alive(false);
+        let a_ref = Arc::clone(&a);
+        let g = LoadBalanceGroup::new("lb", vec![a], LbStrategy::RoundRobin);
+        let wake = g.probe_wake().expect("load-balance exposes probe_wake");
+
+        assert!(matches!(
+            g.dial_tcp(&Metadata::default()).await,
+            Err(MeowError::NoProxyAvailable)
+        ));
+        assert!(has_permit(wake), "all-dead dial_tcp must wake probe");
+
+        assert!(matches!(
+            g.dial_udp(&Metadata::default()).await,
+            Err(MeowError::NoProxyAvailable)
+        ));
+        assert!(has_permit(wake), "all-dead dial_udp must wake probe");
+
+        // Alive TCP-only member: UDP capability refusal must NOT wake probe.
+        a_ref.set_alive(true);
+        assert!(matches!(
+            g.dial_udp(&Metadata::default()).await,
+            Err(MeowError::NotSupported(_))
+        ));
+        assert!(
+            !has_permit(wake),
+            "UDP capability refusal must not wake probe"
+        );
     }
 }

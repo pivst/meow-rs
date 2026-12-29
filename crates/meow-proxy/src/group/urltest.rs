@@ -476,25 +476,25 @@ impl ProxyAdapter for UrlTestGroup {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        self.usage.touch_user_traffic(metadata);
+        self.usage
+            .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
-        if let Some(target) = &front_hop {
-            super::note_front_hop_member(&self.chain_health, target, &proxy);
-        }
-        let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        let conn = attempt.run(proxy.dial_tcp(metadata)).await?;
-        Ok(match front_hop {
-            Some(target) => {
-                super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
-            }
-            None => conn,
-        })
+        super::dial_group_member_tcp(
+            &self.name,
+            &self.dial_failures,
+            &self.chain_health,
+            &proxy,
+            front_hop,
+            metadata,
+        )
+        .await
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        self.usage.touch_user_traffic(metadata);
+        self.usage
+            .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         let lease_key = self as *const Self as usize;
         let proxy = super::udp_pick_with_lease(lease_key, || self.pick_for_dial())
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
@@ -504,7 +504,8 @@ impl ProxyAdapter for UrlTestGroup {
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
         if touch {
-            self.usage.touch_user_traffic(metadata);
+            self.usage
+                .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         }
         // upstream `Unwrap` → `fast(touch)`: `touch` gates only usage
         // recording — the recompute and the `fastest` update happen on
@@ -595,6 +596,14 @@ impl Proxy for UrlTestGroup {
 
     fn chain_health(&self) -> Option<&Arc<ChainHealth>> {
         Some(&self.chain_health)
+    }
+
+    fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        Some(self.dial_failures.probe_wake())
+    }
+
+    fn set_lazy_wake(&self, armed: bool) {
+        self.usage.set_wake(armed);
     }
 }
 

@@ -1,3 +1,6 @@
+#[cfg(feature = "http-capture")]
+mod capture;
+
 use crate::sniffer::SnifferRuntime;
 use base64::Engine;
 use meow_common::{
@@ -361,12 +364,13 @@ async fn handle_http_inner(
                         // keep the path. Rebuild headers without Proxy-* headers while
                         // preserving all other field bytes exactly.
                         let path = extract_path_from_url(url);
-                        let rewritten = rewrite_plain_request(&request, path);
+                        let rewritten = rewrite_plain_request(&request, &path);
 
                         // Force a one-request upstream exchange. The bounded client
                         // wrapper forwards exactly this request body, holds any
                         // pipelined request back, and marks the final response close.
                         remote.write_all(&rewritten).await?;
+                        remote.flush().await?;
                         let up = Arc::clone(_guard.counters());
                         // The request head is upload too: written here, not
                         // by the relay below (mihomo counts it as well).
@@ -392,6 +396,12 @@ async fn handle_http_inner(
                             request.upgrade_requested,
                             &pass_upstream_shutdown,
                         ));
+                        #[cfg(feature = "http-capture")]
+                        if inner.capture.active() {
+                            client.capture =
+                                capture::Plain::begin(&inner.capture, host, port, &path, &request)
+                                    .map(Box::new);
+                        }
                         // Client EOF should finish the upload direction and arm the
                         // relay linger, but it must not half-close an encrypted proxy
                         // transport before the origin has produced its response. A
@@ -851,6 +861,8 @@ struct SingleRequestClient<'stream, 'buffered, 'gate> {
     client: &'stream mut TcpStream,
     buffered: &'buffered [u8],
     buffered_pos: usize,
+    #[cfg(feature = "http-capture")]
+    capture: Option<Box<capture::Plain>>,
     body: RequestBodyDecoder,
     client_eof: bool,
     discarded_client_bytes: usize,
@@ -880,6 +892,8 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
             client,
             buffered,
             buffered_pos: 0,
+            #[cfg(feature = "http-capture")]
+            capture: None,
             body: RequestBodyDecoder::new(body_kind),
             client_eof: false,
             discarded_client_bytes: 0,
@@ -986,6 +1000,10 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
                 ResponseConnection::Close,
             )?;
             self.response_state = ResponseWriteState::FinalPending;
+        }
+        #[cfg(feature = "http-capture")]
+        if let Some(capture) = &mut self.capture {
+            capture.response_head(status, &self.response_buf[..self.response_len]);
         }
         Ok(())
     }
@@ -1165,6 +1183,10 @@ impl AsyncRead for SingleRequestClient<'_, '_, '_> {
                     Ok(consumed) => consumed,
                     Err(error) => return Poll::Ready(Err(error)),
                 };
+                #[cfg(feature = "http-capture")]
+                if let Some(capture) = &mut this.capture {
+                    capture.upload(&source[..consumed]);
+                }
                 destination.put_slice(&source[..consumed]);
                 this.buffered_pos += consumed;
                 continue;
@@ -1185,6 +1207,10 @@ impl AsyncRead for SingleRequestClient<'_, '_, '_> {
                         Ok(consumed) => consumed,
                         Err(error) => return Poll::Ready(Err(error)),
                     };
+                    #[cfg(feature = "http-capture")]
+                    if let Some(capture) = &mut this.capture {
+                        capture.upload(&socket_read.filled()[..consumed]);
+                    }
                     let discarded = filled - consumed;
                     // `take` does not propagate the child ReadBuf's initialized
                     // length back to its parent. Record it before advancing so
@@ -1224,7 +1250,13 @@ impl AsyncWrite for SingleRequestClient<'_, '_, '_> {
                     Poll::Pending => return Poll::Pending,
                 },
                 ResponseWriteState::Streaming | ResponseWriteState::Upgraded => {
-                    return Pin::new(&mut *this.client).poll_write(cx, source);
+                    let written =
+                        std::task::ready!(Pin::new(&mut *this.client).poll_write(cx, source))?;
+                    #[cfg(feature = "http-capture")]
+                    if let Some(capture) = &mut this.capture {
+                        capture.download(&source[..written]);
+                    }
+                    return Poll::Ready(Ok(written));
                 }
                 ResponseWriteState::Head => {
                     if source.is_empty() {
@@ -1297,6 +1329,10 @@ impl AsyncWrite for SingleRequestClient<'_, '_, '_> {
             )));
         }
         if !this.response_done {
+            #[cfg(feature = "http-capture")]
+            if let Some(capture) = &mut this.capture {
+                capture.eof();
+            }
             this.response_done = true;
             cx.waker().wake_by_ref();
         }
@@ -2013,14 +2049,24 @@ fn host_header<'a>(request: &'a RequestHead<'_>) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+/// Strip an ASCII case-insensitive HTTP/WS scheme prefix, returning
+/// `(rest, default_port)`.
+fn strip_url_scheme(url: &str) -> (&str, u16) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url, 80);
+    };
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+        (rest, 443)
+    } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+        (rest, 80)
+    } else {
+        (url, 80)
+    }
+}
+
 /// Parse host and port from an absolute HTTP or WebSocket URL.
 fn parse_url_host_port(url: &str) -> (&str, u16) {
-    // Strip scheme
-    let without_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("ws://"))
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
+    let (without_scheme, default_port) = strip_url_scheme(url);
     // Take the authority part: RFC 3986 ends it at the first `/`, `?` or
     // `#`, so `http://evil.com?x` names `evil.com` exactly as the origin
     // and any upstream read it (issue #734).
@@ -2028,20 +2074,25 @@ fn parse_url_host_port(url: &str) -> (&str, u16) {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(without_scheme);
-    let default_port = if url.starts_with("https://") { 443 } else { 80 };
     parse_host_port(authority, default_port)
 }
 
-/// Extract the path from an absolute HTTP or WebSocket URL.
-fn extract_path_from_url(url: &str) -> &str {
-    let without_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("ws://"))
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    without_scheme
-        .find('/')
-        .map_or("/", |i| &without_scheme[i..])
+/// Extract the origin-form request-target (`path[?query]`) from an absolute
+/// HTTP or WebSocket URL, stripping any `#fragment` and normalizing
+/// query-only targets (`http://example.com?q=/admin` -> `/?q=/admin`).
+fn extract_path_from_url(url: &str) -> std::borrow::Cow<'_, str> {
+    let (without_scheme, _) = strip_url_scheme(url);
+    let without_fragment = without_scheme
+        .split_once('#')
+        .map_or(without_scheme, |(before, _)| before);
+    match (without_fragment.find('/'), without_fragment.find('?')) {
+        (Some(slash), Some(query)) if query < slash => {
+            std::borrow::Cow::Owned(format!("/{}", &without_fragment[query..]))
+        }
+        (Some(slash), _) => std::borrow::Cow::Borrowed(&without_fragment[slash..]),
+        (None, Some(query)) => std::borrow::Cow::Owned(format!("/{}", &without_fragment[query..])),
+        (None, None) => std::borrow::Cow::Borrowed("/"),
+    }
 }
 
 /// Parse `Proxy-Authorization: Basic <base64>` from parsed request headers.
@@ -2542,5 +2593,34 @@ mod tests {
             ),
             "expected post-sniff overridden host in plain-HTTP warn log, got: {logs}"
         );
+    }
+
+    #[test]
+    fn url_helpers_handle_case_insensitive_schemes_fragments_and_query_only_paths() {
+        assert_eq!(
+            parse_url_host_port("HTTP://EXAMPLE.COM/path"),
+            ("EXAMPLE.COM", 80)
+        );
+        assert_eq!(
+            parse_url_host_port("HTTPS://example.com/path"),
+            ("example.com", 443)
+        );
+        assert_eq!(
+            parse_url_host_port("HTTP://example.com?q=/admin#frag"),
+            ("example.com", 80)
+        );
+        assert_eq!(
+            extract_path_from_url("HTTP://example.com/a/b?x=1#frag"),
+            "/a/b?x=1"
+        );
+        assert_eq!(
+            extract_path_from_url("http://example.com?q=/admin"),
+            "/?q=/admin"
+        );
+        assert_eq!(
+            extract_path_from_url("http://example.com?q=/admin#frag"),
+            "/?q=/admin"
+        );
+        assert_eq!(extract_path_from_url("HTTP://example.com#frag"), "/");
     }
 }

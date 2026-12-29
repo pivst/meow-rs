@@ -440,6 +440,8 @@ pub struct DnsClient {
     /// own TLS session pool, proxy tag and certificate roots.
     #[cfg(feature = "quic-dns")]
     doh_h1: Option<Box<DnsClient>>,
+    #[cfg(feature = "tailscale")]
+    tailscale_registry: parking_lot::RwLock<Arc<meow_common::TailscaleRegistry>>,
 }
 
 /// What the pool does to an element it discards while an async context
@@ -837,6 +839,10 @@ enum Transport {
     RCode {
         code: ResponseCode,
     },
+    #[cfg(feature = "tailscale")]
+    Tailscale {
+        node: Arc<str>,
+    },
 }
 
 impl Transport {
@@ -853,6 +859,8 @@ impl Transport {
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
             #[cfg(test)]
             Self::TimedA { .. } => unreachable!("synthetic upstream has no dial address"),
+            #[cfg(feature = "tailscale")]
+            Self::Tailscale { .. } => unreachable!("transport has no dial address"),
             Self::System { .. } | Self::RCode { .. } => {
                 unreachable!("transport has no dial address")
             }
@@ -918,6 +926,8 @@ impl DnsClient {
             quic: None,
             #[cfg(feature = "quic-dns")]
             doh_h1: None,
+            #[cfg(feature = "tailscale")]
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
 
@@ -945,6 +955,8 @@ impl DnsClient {
             quic: None,
             #[cfg(feature = "quic-dns")]
             doh_h1: None,
+            #[cfg(feature = "tailscale")]
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
 
@@ -972,7 +984,72 @@ impl DnsClient {
             quic: None,
             #[cfg(feature = "quic-dns")]
             doh_h1: None,
+            #[cfg(feature = "tailscale")]
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
+    }
+
+    /// Tailscale MagicDNS / Split-DNS responder bound to a named Tailscale node.
+    #[cfg(feature = "tailscale")]
+    pub fn tailscale(node: &str, registry: Arc<meow_common::TailscaleRegistry>) -> Self {
+        Self {
+            transport: Transport::Tailscale {
+                node: Arc::from(node),
+            },
+            timeout: DEFAULT_QUERY_TIMEOUT,
+            proxy: None,
+            proxy_target: None,
+            domain_udp: false,
+            #[cfg(feature = "encrypted")]
+            tls_extra_roots: Vec::new(),
+            label: None,
+            tcp_pool: Pool::new(TCP_POOL_CAPACITY, TCP_POOL_IDLE_TIMEOUT),
+            #[cfg(feature = "encrypted")]
+            tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
+            #[cfg(feature = "encrypted")]
+            tls_pool_disabled: false,
+            #[cfg(feature = "doh-h2")]
+            doh_h2: parking_lot::Mutex::default(),
+            #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
+            probe_dead: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "quic-dns")]
+            quic: None,
+            #[cfg(feature = "quic-dns")]
+            doh_h1: None,
+            tailscale_registry: parking_lot::RwLock::new(registry),
+        }
+    }
+
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn bind_tailscale_registry(&self, registry: &Arc<meow_common::TailscaleRegistry>) {
+        *self.tailscale_registry.write() = Arc::clone(registry);
+        #[cfg(feature = "quic-dns")]
+        if let Some(h1) = self.doh_h1.as_deref() {
+            h1.bind_tailscale_registry(registry);
+        }
+    }
+
+    /// Returns the bound Tailscale node name when this upstream uses `ts://<node>`.
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn tailscale_node(&self) -> Option<&str> {
+        match &self.transport {
+            Transport::Tailscale { node } => Some(node.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this upstream directly targets Tailscale's Quad100
+    /// virtual MagicDNS address (`100.100.100.100:53` or `[fd7a:115c:a1e0::53]:53`).
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn is_quad100_client(&self) -> bool {
+        self.proxy.is_none()
+            && self.proxy_target.is_none()
+            && match &self.transport {
+                Transport::Udp { addr } | Transport::Tcp { addr } => {
+                    addr.port() == 53 && meow_common::is_quad100(addr.ip())
+                }
+                _ => false,
+            }
     }
 
     /// DNS over TLS (RFC 7858).
@@ -1003,6 +1080,8 @@ impl DnsClient {
             quic: None,
             #[cfg(feature = "quic-dns")]
             doh_h1: None,
+            #[cfg(feature = "tailscale")]
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
 
@@ -1037,6 +1116,8 @@ impl DnsClient {
             quic: None,
             #[cfg(feature = "quic-dns")]
             doh_h1: None,
+            #[cfg(feature = "tailscale")]
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
 
@@ -1131,6 +1212,8 @@ impl DnsClient {
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
             quic: Some(Arc::new(QuicUpstream::new(mode, addr, Arc::from(sni)))),
             doh_h1,
+            #[cfg(feature = "tailscale")]
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
 
@@ -1346,6 +1429,11 @@ impl DnsClient {
                 Transport::TimedA { .. } => "timed-a".to_owned(),
                 Transport::System { .. } => "system".to_owned(),
                 Transport::RCode { code } => format!("rcode:{code:?}"),
+                #[cfg(feature = "tailscale")]
+                Transport::Tailscale { node, .. } => {
+                    const TS_SCHEME: &str = "ts";
+                    format!("{TS_SCHEME}://{node}")
+                }
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { addr, sni, .. } => {
                     if sni.is_empty() {
@@ -2317,6 +2405,29 @@ impl DnsClient {
             return exchange_system(&servers, sockets, wire, expected, deadline, self.timeout)
                 .await;
         }
+        #[cfg(feature = "tailscale")]
+        if let Transport::Tailscale { node } = &self.transport {
+            if self.proxy.is_some() {
+                return Err(ClientError::Protocol(
+                    "tailscale nameservers already route through the named tailscale node and cannot be proxied",
+                ));
+            }
+            let reg = Arc::clone(&self.tailscale_registry.read());
+            let handle = reg
+                .get(node)
+                .or_else(|| meow_common::global_tailscale_registry().get(node))
+                .ok_or_else(|| {
+                    ClientError::Io(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        format!("tailscale node '{node}' is not active"),
+                    ))
+                })?;
+            let response = handle
+                .query_dns(wire)
+                .await
+                .map_err(|e| ClientError::Io(io::Error::other(e)))?;
+            return decode_validated_response(&response, expected);
+        }
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
                 // The UDP-associate path is only safe for a hostname upstream
@@ -2341,6 +2452,12 @@ impl DnsClient {
                 }
                 #[cfg(test)]
                 Transport::TimedA { .. } => unreachable!("synthetic upstream cannot be proxied"),
+                #[cfg(feature = "tailscale")]
+                Transport::Tailscale { .. } => {
+                    return Err(ClientError::Protocol(
+                        "unexpected transport in proxied exchange",
+                    ));
+                }
                 Transport::System { .. } | Transport::RCode { .. } => {
                     return Err(ClientError::Protocol(
                         "unexpected transport in proxied exchange",
@@ -2374,8 +2491,46 @@ impl DnsClient {
                 ));
                 Ok(reply)
             }
-            Transport::Udp { addr } => udp_exchange(factory(), *addr, wire, expected).await,
-            Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
+            Transport::Udp { addr } => {
+                #[cfg(feature = "tailscale")]
+                if addr.port() == 53 && meow_common::is_quad100(addr.ip()) {
+                    let qhost = expected.query.name.to_ascii();
+                    let reg = Arc::clone(&self.tailscale_registry.read());
+                    if let Some(handle) = reg.find_magic_dns_responder(Some(&qhost)).or_else(|| {
+                        meow_common::global_tailscale_registry()
+                            .find_magic_dns_responder(Some(&qhost))
+                    }) {
+                        let response = handle
+                            .query_dns(wire)
+                            .await
+                            .map_err(|e| ClientError::Io(io::Error::other(e)))?;
+                        return decode_validated_response(&response, expected);
+                    }
+                }
+                udp_exchange(factory(), *addr, wire, expected).await
+            }
+            Transport::Tcp { addr } => {
+                #[cfg(feature = "tailscale")]
+                if addr.port() == 53 && meow_common::is_quad100(addr.ip()) {
+                    let qhost = expected.query.name.to_ascii();
+                    let reg = Arc::clone(&self.tailscale_registry.read());
+                    if let Some(handle) = reg.find_magic_dns_responder(Some(&qhost)).or_else(|| {
+                        meow_common::global_tailscale_registry()
+                            .find_magic_dns_responder(Some(&qhost))
+                    }) {
+                        let response = handle
+                            .query_dns(wire)
+                            .await
+                            .map_err(|e| ClientError::Io(io::Error::other(e)))?;
+                        return decode_validated_response(&response, expected);
+                    }
+                }
+                self.tcp_exchange_pooled(*addr, wire, expected).await
+            }
+            #[cfg(feature = "tailscale")]
+            Transport::Tailscale { .. } => Err(ClientError::Protocol(
+                "unexpected transport in single-server exchange",
+            )),
             Transport::System { .. } | Transport::RCode { .. } => Err(ClientError::Protocol(
                 "unexpected transport in single-server exchange",
             )),
@@ -4088,15 +4243,23 @@ mod tests {
     #[cfg(feature = "encrypted")]
     #[tokio::test]
     async fn doh_response_chunk_size_overflow_is_rejected() {
-        for raw in [
+        // Build target-width-aware `usize::MAX` declarations: hard-coded
+        // 16-hex-digit values overflow the parser on 32-bit targets before
+        // reaching the `size > MAX_DOH_RESPONSE_BYTES` arithmetic guards.
+        let max = format!("{:x}", usize::MAX);
+        let max_minus_1 = format!("{:x}", usize::MAX - 1);
+        let cases = [
             // First chunk declares usize::MAX.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nB"[..],
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{max}\r\nB"),
             // A prior chunk makes `body.len() + size` the wrap site.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nffffffffffffffff\r\nB"[..],
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n{max}\r\nB"),
             // usize::MAX - 1 keeps `size + 2` on the wrap boundary too.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nfffffffffffffffe\r\nB"[..],
-        ] {
-            match doh_response(raw).await {
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n{max_minus_1}\r\nB"
+            ),
+        ];
+        for raw in cases {
+            match doh_response(raw.as_bytes()).await {
                 Err(ClientError::Protocol("doh: response exceeds maximum size")) => {}
                 other => panic!("expected oversized-chunk rejection, got {other:?}"),
             }

@@ -71,7 +71,8 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG, Cloudflare WARP `reserved`, and per-node in-tunnel `dns`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
 | `proxies:` — MASQUE | ✓ | Cloudflare WARP `type: masque` outbound (HTTP/3 `cf-connect-ip`, QUIC DATAGRAM over smoltcp, P-256 client key + server SPKI pin, TCP + optional UDP). In `full`, excluded from `minimal` — see [masque.md](masque.md). |
 | `proxies:` — TrustTunnel | ~ | Opt-in HTTP/2 (`--features trusttunnel`) and HTTP/3 (`--features trusttunnel-h3`, `quic: true`) client outbound; excluded from `full` and `minimal` by default — see [specs/proxy-trusttunnel.md](specs/proxy-trusttunnel.md). |
-| `proxies:` — TUIC / SSH | ✗ | Not implemented. |
+| `proxies:` — TUIC | ✓ | TUIC v5 outbound (`uuid` + `password`; v4 `token` is an explicit error), UDP `native` / `quic` / `udp-over-stream` v2, 0-RTT, heartbeat. In `full`, excluded from `minimal` — see [tuic.md](tuic.md). |
+| `proxies:` — SSH | ✗ | Not implemented. |
 | `proxies:` invalid static entries | differs deliberately | [ADR-0002](adr/0002-upstream-divergence-policy.md) Class A: a declared target vanishing changes routing and privacy properties, so lenient startup binds a failed named static leaf as a dead unavailable placeholder — the name keeps resolving and every dial through it fails closed instead of sliding to another target. Strict mode and `meow -t` reject the document. The boundary is deliberate: a name that was never declared (or was removed) keeps mihomo's scan-continuation semantics ([#513](https://github.com/MetaCubeX/mihomo/issues/513)), groups keep their member/liveness rules — a `load-balance` with no usable UDP member and a relay whose chain cannot expand still decline UDP and let ordinary scanning continue — and provider-supplied nodes keep provider-specific filtering/drop semantics. |
 | `proxies:` — rematch | ✓ | Control outbound (upstream `C.Rematch`): carries no address and never dials — a rule that selects it stamps `Metadata.rematchName` (`target-rematch-name`) and/or switches the active rule list (`target-sub-rule`) and re-enters the scan iteratively. At least one `target-*` field required; `""` is the explicit clear form (clears the marker / returns to the top-level rules), `null`/omitted leaves the field unchanged. No `server`/`port`; `udp:` is ignored (the transition precedes the capability check) and `dialer-proxy` is a hard error. Re-visiting an adapter or exceeding 32 transitions rejects the flow — no slide to a later rule. |
 | `proxies:` — dns | ✓ | Resolver leaf (upstream `C.Dns`): consumes the flow's raw DNS payload through meow's own resolver — the nominal destination is never contacted, `DST-PORT,53,dns-out` is routing syntax only. No endpoint keys; `server`/`port`/`udp`/transport keys are ignored with warnings (any shape, even ill-typed) and `dialer-proxy` is ignored. Works on `proxies:` entries and inside `proxy-providers:`. See [specs/dns-outbound.md](specs/dns-outbound.md). |
@@ -107,7 +108,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `dns:` — `fallback-filter` | ✓ | GeoIP/IP-CIDR/domain gates. |
 | `hosts:` (top level) + `dns:` `use-system-hosts` | ✓ | M1.E-5, wildcards supported. |
 | `dns:` — `fake-ip` mode | ✓ | v4/v6 pools, `fake-ip-filter`, `fake-ip-filter-mode`, `store-fake-ip` JSON persistence. See §fake-ip mode. |
-| `tproxy-port` | ✓ | Linux nftables / macOS pf. Managed-REDIRECT semantic (TCP, host `output` chain) — mihomo's real-TPROXY shorthand maps to `listeners:` `type: tproxy transparent: true` instead. |
+| `tproxy-port` | ✓ | Linux: real TPROXY TCP inbound (`firewall: false`, `transparent: true`, rules owned by the deployer, bound per `bind-address`/`allow-lan`); macOS: managed pf REDIRECT bound to `127.0.0.1` (unchanged). For the former Linux managed output-chain REDIRECT, declare `listeners:` `type: tproxy` with `firewall: true`. |
 | `redir-port` | ✓ | Deployer-REDIRECT listener, meow owns no rules. Same as `listeners:` `type: redir`. |
 | `routing-mark` | ✓ | Linux only. `SO_MARK` on every outbound socket; the deployer's rules exempt meow's own traffic. |
 | `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. Unversioned `chrome`, `firefox`, `safari`, `ios` and `edge` offer `X25519MLKEM768` ahead of the classical groups; `chrome120`, `firefox120`, `safari16`, `ios14` and `edge85` keep the historical group lists. `android` stays classical. shadow-tls v2 removes the hybrid group after shaping. |
@@ -542,8 +543,12 @@ The following protocols are not available in the default app build. Using them
 in `proxies:` will produce a hard parse error unless a feature note says
 otherwise:
 
-- **TUIC** — not implemented.
 - **SSH** — niche; deferred.
+- **TUIC** — supported behind the `tuic` Cargo feature. Part of the `full`
+  bundle, so the published release binaries carry it; `minimal` builds leave
+  it out and a `type: tuic` node there fails to parse with an error naming
+  the feature (ADR-0007 binary-size caps). TUIC v5 only — a v4 `token` node
+  is an explicit error.
 - **WireGuard** — supported behind the `wireguard` Cargo feature. Part of the
   `full` bundle, so the published release binaries carry it; `minimal` builds
   leave it out and a `type: wireguard` node there fails to parse with an error
@@ -591,7 +596,7 @@ proxy-groups:
     url: https://www.gstatic.com/generate_204
     interval: 300               # health-check sweep, seconds (0 = disabled)
     strategy: round-robin       # round-robin (default) | consistent-hashing
-    lazy: false
+    lazy: true                  # default (inherits top-level health-check-lazy)
 ```
 
 **Divergences from Go mihomo:**
@@ -899,7 +904,7 @@ using them will produce a clear error at startup.
 
 | Feature | Reason | Alternative |
 |---------|--------|-------------|
-| TUIC, SSH protocols | Protocol scope and dependency budget | Revisit in M2+ if users need them |
+| SSH protocol | Protocol scope and dependency budget | Revisit in M2+ if users need it |
 
 ---
 
@@ -1016,11 +1021,12 @@ cargo build --release --no-default-features -p meow-dns
 
 Most common format from public providers. Typical issues:
 
-1. **Unsupported proxy types** — TUIC, SSH, ShadowsocksR, and other niche
-   upstream protocols still need replacement or removal. AnyTLS and WireGuard
-   work out of the box in the release binaries (the `full` bundle); a
-   `minimal` build needs `--features anytls` for AnyTLS and the `wireguard`
-   feature for WireGuard.
+1. **Unsupported proxy types** — SSH, ShadowsocksR, and other niche
+   upstream protocols still need replacement or removal. TUIC (v5), AnyTLS and
+   WireGuard work out of the box in the release binaries (the `full` bundle);
+   a `minimal` build needs the `tuic`, `anytls` or `wireguard` feature.
+   TUIC v4 (`token`) nodes are rejected with an explicit error — only v5
+   (`uuid` + `password`) is supported.
 2. **`enhanced-mode: fake-ip`** — supported. Migration from a prior
    meow-rs release that warned-and-fell-back to `normal` is automatic;
    no config change required.
@@ -1055,18 +1061,22 @@ Most common format from public providers. Typical issues:
 1. **TUN users** — meow-rs has a `tun:` section (feature `listener-tun`;
    `auto-route: true` captures all traffic and `dns-hijack` defaults on, no
    `auto-redirect` / `strict-route` needed; see `docs/tun.md`), or use
-   `tproxy-port` with nftables `TPROXY`/`REDIRECT` rules.
+   `tproxy-port` with deployer-owned nftables TPROXY rules (Linux) / managed
+   pf REDIRECT rules (macOS).
 2. **`redir-port`** — supported: a `type: redir` REDIRECT inbound whose
-   rules the deployer owns entirely (meow installs nothing). Upstream's
-   `tproxy-port` real-TPROXY semantic is a `listeners:` `type: tproxy`
-   entry with `transparent: true` (Linux only, `firewall: false`
-   required) — meow's `tproxy-port` shorthand keeps the managed-REDIRECT
-   behaviour the crate has always had. `routing-mark` is also supported
-   (Linux only) — `SO_MARK` on all outbound sockets so the deployer's
-   nftables `meta mark` accept rule keeps meow's own traffic out of its
-   TPROXY/REDIRECT rules; meow's managed firewall installs the matching
-   exemption itself and refuses runtime `routing-mark` changes while it
-   is up.
+   rules the deployer owns entirely (meow installs nothing). On Linux,
+   `tproxy-port` is now mihomo's real TCP TPROXY inbound: it creates a
+   `type: tproxy` listener with `transparent: true` and `firewall: false`,
+   bound per `bind-address`/`allow-lan`, and expects mangle-prerouting
+   `tproxy` rules plus fwmark policy routing from the deployer. The same
+   listener can be declared explicitly under `listeners:` (`type: tproxy`,
+   `transparent: true`, `firewall: false`, Linux only). Non-Linux platforms
+   (macOS) keep the historical `tproxy-port` managed pf REDIRECT behavior
+   unchanged. `routing-mark` is also supported (Linux only) — `SO_MARK` on all
+   outbound sockets so the deployer's nftables `meta mark` accept rule keeps
+   meow's own traffic out of its TPROXY/REDIRECT rules; a managed firewall
+   installs the matching exemption itself and refuses runtime `routing-mark`
+   changes while it is up.
 3. **PROCESS-NAME / PROCESS-PATH rules** — platform lookup wired (Linux netlink,
    macOS libproc) via M1.D-1. Elsewhere (Android, iOS) they stay dead unless
    the embedder's inbound names each flow's owner itself and calls
@@ -1076,8 +1086,9 @@ Most common format from public providers. Typical issues:
 4. **Firewall-management polarity is reversed.** In Go mihomo the top-level
    `iptables:` block defaults **off** (the deployer owns redirect rules
    unless they opt in); in meow-rs the equivalent `firewall:` key lives on a
-   `listeners:` tproxy entry and defaults **on** (managed nftables/pf table),
-   and the `tproxy-port` shorthand is always managed. A config that ran
+   `listeners:` tproxy entry and defaults **on** (managed nftables/pf table).
+   On Linux `tproxy-port` is deployer-managed (real TPROXY, `firewall: false`);
+   on macOS it keeps the managed pf REDIRECT shorthand. A config that ran
    externally-managed rules upstream must set `firewall: false` explicitly on
    the listener, or meow will install its own `inet meow_tproxy_<pid>_<seq>` /
    `com.apple/com.meow.tproxy.<pid>.<seq>` pf anchor alongside yours. A stray top-level `firewall:` key warns and is ignored —
@@ -1085,10 +1096,10 @@ Most common format from public providers. Typical issues:
    `iptables:` block itself (`enable`/`inbound-interface`/`bypass`/
    `dns-redirect`) is likewise ignored.
 5. **UDP TPROXY is opt-in and externally managed.** Upstream's
-   `tproxy-port` intercepts TCP **and** UDP; meow-rs's shorthand is TCP-only —
-   a migrated deployer steering UDP at it silently blackholes the datagrams
-   (they never reach a socket meow owns). To serve UDP, declare a
-   `listeners:` tproxy entry with `udp: true`, which requires
+   `tproxy-port` intercepts TCP **and** UDP; meow-rs's Linux `tproxy-port`
+   shorthand is TCP-only — a migrated deployer steering UDP at it silently
+   blackholes the datagrams (they never reach a socket meow owns). To serve
+   UDP, declare a `listeners:` tproxy entry with `udp: true`, which requires
    `firewall: false` (the managed firewall only covers host output-chain TCP
    REDIRECT) — upstream's `udp: true` + managed `iptables` combination has no
    direct equivalent. UDP is Linux-only and `prerouting`-scoped; IPv4 and
@@ -1146,7 +1157,8 @@ The following are unsupported or intentionally rejected:
 - **Encrypted DNS (`tls://`, `https://`, `quic://`) in a `minimal` build** —
   hard error (`tls://`/`https://` name `encrypted`; `quic://` names `quic-dns`;
   `prefer-h3`/`?h3=` names `dns-quic`); supported in `full` / release binaries.
-- **TUIC / SSH / ShadowsocksR proxies** — hard error; no adapter.
+- **SSH / ShadowsocksR proxies** — hard error; no adapter.
+- **TUIC v4 (`token`) proxies** — hard error; use TUIC v5 (`uuid` + `password`).
 - **AnyTLS or WireGuard proxies in a `minimal` build** — hard error; the
   `full` bundle and the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.

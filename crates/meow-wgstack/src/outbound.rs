@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
 use smoltcp::iface::{Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::socket::{tcp, udp};
@@ -25,8 +25,9 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 use crate::{
-    alloc_tcp_buffers, note_count, note_drop, udp_dst_port, ChannelDevice, DropStats,
-    SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, WgStream, TCP_READ_QUEUE, TCP_WRITE_QUEUE,
+    alloc_tcp_buffers_pair, note_count, note_drop, udp_dst_port, ChannelDevice, DropStats,
+    SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, TcpTxPacer, TcpTxPacerConfig, WgStream,
+    TCP_READ_QUEUE, TCP_WRITE_QUEUE,
 };
 
 /// UDP conn-channel depths — the WG-measured values every transport
@@ -42,6 +43,13 @@ pub const UDP_SOCKET_BYTES: usize = 262144;
 /// channel must cover the largest socket buffer the stack serves, or a
 /// bulk receiver with a full channel loses window it already had.
 pub const TCP_READ_CHUNK: usize = 65536;
+
+/// Per-socket byte cap on coalesced `pending_read` + `pending_read_buf` slabs
+/// parked while `read_tx` is temporarily full (`1 MiB`, bounded by `rx_cap`).
+/// Draining `smoltcp`'s ring into full `64 KiB` slabs prevents sub-chunk slot
+/// starvation on `read_tx` and avoids `smoltcp` 0.13's RFC 7323 scaled-window
+/// right-edge truncation when `rx_buffer` hits 100% capacity.
+pub const TCP_PENDING_READ_MAX_BYTES: usize = 1024 * 1024;
 
 /// Dead-conn teardown grace: both conn channel halves closed starts the
 /// clock; past it the socket is aborted regardless of close state.
@@ -93,8 +101,16 @@ pub struct TcpState {
     /// (shutdown/close markers ride the same queue to stay ordered).
     pub out: VecDeque<TcpIo>,
     /// Socket→conn chunks the conn channel had no room for; flushed ahead
-    /// of new `recv` pulls so ordering survives.
+    /// of `pending_read_buf` and new `recv` pulls so ordering survives.
     pub pending_read: VecDeque<StreamEvent>,
+    /// Coalescing buffer for `< TCP_READ_CHUNK` socket reads accumulated while
+    /// `read_tx` is full; promoted to `pending_read` at [`TCP_READ_CHUNK`] and
+    /// reset to zero capacity once flushed.
+    pub pending_read_buf: BytesMut,
+    /// Total payload bytes currently queued in `pending_read`.
+    pub pending_read_queued_bytes: usize,
+    /// Maximum bytes buffered across `pending_read` + `pending_read_buf`.
+    pub pending_read_cap: usize,
     pub eof_sent: bool,
     /// A `Shutdown` was already consumed: the FIN is flowing, so a later
     /// conn-drop must not downgrade the close to `abort()` and RST the
@@ -111,6 +127,17 @@ pub struct TcpState {
     /// intervals is the observable 1 s min-RTO signature.
     pub snap_txq: usize,
     pub snap_txq_at: StdInstant,
+    pub tx_pacer: Option<TcpTxPacer>,
+}
+
+impl TcpState {
+    /// `true` when buffered RX data or events remain in `pending_read` or
+    /// `pending_read_buf` ahead of the `smoltcp` socket ring.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_read(&self) -> bool {
+        !self.pending_read.is_empty() || !self.pending_read_buf.is_empty()
+    }
 }
 
 pub struct UdpState {
@@ -130,9 +157,12 @@ pub struct UdpState {
     /// The `rx_sockbuf_dropped` subset confirmed for this socket.
     pub rx_sockbuf_dropped: u64,
     /// Shared with the conn's close bit only for transports that opt
-    /// into actor-visible close (MASQUE). WireGuard keeps its original
-    /// queued-marker/drop lifecycle and therefore carries no actor bit.
+    /// into actor-visible close (MASQUE/WireGuard).
     pub closed: Option<Arc<AtomicBool>>,
+    /// Set once `UdpIo::Close` / channel disconnect / `closed` bit was observed;
+    /// keeps the socket alive across one `poll_stack()` if `socket.send_queue() > 0`
+    /// so final datagrams flush onto the wire before removal.
+    closing: bool,
 }
 
 /// Construction contract for one transport's outbound stack. Buffer
@@ -144,8 +174,12 @@ pub struct OutboundConfig {
     pub label: &'static str,
     /// Node name, for the same diagnostics.
     pub name: String,
-    /// Per-direction TCP socket buffer bytes for every dial.
+    /// Per-socket TCP RX buffer ceiling (and default TX ceiling when
+    /// `tcp_tx_socket_buf` is `None`).
     pub tcp_socket_buf: usize,
+    /// Optional per-socket TCP TX buffer ceiling. When set, caps the send
+    /// buffer independently of the advertised RX window.
+    pub tcp_tx_socket_buf: Option<usize>,
     /// Inner MTU the conn-facing copies size their scratch against.
     pub inner_mtu: usize,
     /// Tunnel source addresses per family (smoltcp `IpAddress`).
@@ -187,18 +221,22 @@ pub struct OutboundStack {
     pub src_v4: Option<IpAddress>,
     pub src_v6: Option<IpAddress>,
     wake: Arc<tokio::sync::Notify>,
-    pub udp_scratch: Vec<u8>,
     pub stats: DropStats,
     /// `rx_queue` head entries already attributed by
     /// [`scan_udp_offered`](Self::scan_udp_offered) — poll may stop
     /// mid-queue on the egress budget, and a re-scan must not
     /// double-offer the carry-over prefix.
     pub rx_scan_pending: usize,
+    /// Reusable per-pass handle iteration scratch (avoids per-pass Vec allocs).
+    tcp_order: Vec<SocketHandle>,
+    udp_order: Vec<SocketHandle>,
     /// When the last [`STATS_SNAPSHOT_INTERVAL`] snapshot ran.
     pub last_stats: StdInstant,
     label: &'static str,
     name: String,
     tcp_buf_budget: TcpBufBudget,
+    tcp_tx_cap: Option<usize>,
+    tcp_tx_pacer_cfg: Option<TcpTxPacerConfig>,
     /// Demand-paged OS VM backings for live TCP sockets.
     ///
     /// SAFETY: MUST stay declared after `sockets` so Rust drops every
@@ -226,13 +264,16 @@ impl OutboundStack {
             src_v4: config.src_v4,
             src_v6: config.src_v6,
             wake: Arc::new(tokio::sync::Notify::new()),
-            udp_scratch: vec![0u8; config.inner_mtu],
             stats: DropStats::default(),
             rx_scan_pending: 0,
+            tcp_order: Vec::new(),
+            udp_order: Vec::new(),
             last_stats: StdInstant::now(),
             label: config.label,
             name: config.name,
             tcp_buf_budget: TcpBufBudget::new(config.tcp_socket_buf),
+            tcp_tx_cap: config.tcp_tx_socket_buf,
+            tcp_tx_pacer_cfg: None,
             tcp_bufs: HashMap::new(),
             max_tcp: config.max_tcp,
             max_udp: config.max_udp,
@@ -240,6 +281,101 @@ impl OutboundStack {
             udp_max_payload_v6: config.udp_max_payload_v6,
             udp_close_reaps: config.udp_close_reaps,
         }
+    }
+
+    /// Opt into ACK-clocked flight window and per-pass sub-burst pacing on
+    /// newly dialed TCP sockets.
+    pub fn set_tcp_tx_pacer(&mut self, cfg: Option<TcpTxPacerConfig>) {
+        self.tcp_tx_pacer_cfg = cfg;
+    }
+
+    /// Earliest sub-millisecond wakeup (`Some(Duration::ZERO)` for immediate
+    /// emission, `Some(delay)` for microburst pacing, or `None` when every
+    /// socket is either drained or window-limited awaiting wire ACKs) across
+    /// established paced TCP flows.
+    #[must_use]
+    pub fn paced_tx_delay(&self, now: StdInstant) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        for (&handle, st) in &self.tcp {
+            if st.pending.is_none()
+                && (matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty())
+                    || !st.write_rx.is_empty())
+            {
+                if let Some(pacer) = st.tx_pacer.as_ref() {
+                    let sock = self.sockets.get::<tcp::Socket>(handle);
+                    if sock.can_send() {
+                        if let Some(d) = pacer.next_inject_delay(sock.send_queue(), now) {
+                            if d.is_zero() {
+                                return Some(Duration::ZERO);
+                            }
+                            earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                        }
+                    }
+                }
+            }
+        }
+        earliest
+    }
+
+    /// `true` when at least one established paced TCP flow can inject
+    /// additional bytes immediately (`0 µs` pacing wait).
+    #[must_use]
+    pub fn has_paced_tx_backlog(&self) -> bool {
+        self.paced_tx_delay(StdInstant::now()) == Some(Duration::ZERO)
+    }
+
+    /// `true` when at least one established TCP flow can immediately forward
+    /// buffered RX bytes/EOF into `read_tx` (or discard RX on a closed reader)
+    /// without waiting for wire packets or timers.
+    #[must_use]
+    pub fn has_ready_tcp_rx(&self) -> bool {
+        for (&handle, st) in &self.tcp {
+            if st.pending.is_some() {
+                continue;
+            }
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            if st.read_tx.is_closed() {
+                if st.has_pending_read() || sock.can_recv() {
+                    return true;
+                }
+                continue;
+            }
+            if st.read_tx.capacity() > 0 {
+                if st.has_pending_read() || sock.can_recv() || (!st.eof_sent && !sock.may_recv()) {
+                    return true;
+                }
+            } else if st.pending_read_queued_bytes + st.pending_read_buf.len() < st.pending_read_cap
+                && sock.can_recv()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drain buffered RX data from established TCP sockets into `read_tx` /
+    /// `pending_read_buf` ahead of `poll_stack` so `smoltcp` processes newly
+    /// arrived wire segments against an up-to-date receive window.
+    pub fn drain_tcp_rx(&mut self) -> usize {
+        if self.tcp.is_empty() {
+            return 0;
+        }
+        let mut drained = 0usize;
+        let mut tcp_order = std::mem::take(&mut self.tcp_order);
+        tcp_order.clear();
+        tcp_order.extend(self.tcp.keys().copied());
+        for &handle in &tcp_order {
+            let Some(st) = self.tcp.get_mut(&handle) else {
+                continue;
+            };
+            if st.pending.is_some() {
+                continue;
+            }
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            Self::pump_tcp_rx(self.label, &self.name, handle, st, socket, &mut drained);
+        }
+        self.tcp_order = tcp_order;
+        drained
     }
 
     /// The conn → actor work-available signal, shared by every stream
@@ -329,11 +465,12 @@ impl OutboundStack {
             ))));
             return;
         };
-        let sock_buf = self.tcp_buf_budget.next_buf_size();
+        let rx_cap = self.tcp_buf_budget.next_buf_size();
+        let tx_cap = self.tcp_tx_cap.map_or(rx_cap, |cap| cap.min(rx_cap));
         // SAFETY: `self.sockets` is declared before `self.tcp_bufs` (dropped
         // first on Drop/unwind), and `remove_tcp_socket` drops the removed
         // `Socket` before releasing its `SparseSocketBuf`.
-        let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers(sock_buf) };
+        let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers_pair(rx_cap, tx_cap) };
         let mut socket = tcp::Socket::new(rx_buf, tx_buf);
         // TCP_NODELAY: a proxy stream wants latency over tinygram batching.
         socket.set_nagle_enabled(false);
@@ -359,8 +496,14 @@ impl OutboundStack {
             ))));
             return;
         }
-        let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
-        let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
+        let read_q = TCP_READ_QUEUE;
+        let write_q = if self.tcp_tx_pacer_cfg.is_some() {
+            (tx_cap / TCP_READ_CHUNK).clamp(16, TCP_WRITE_QUEUE)
+        } else {
+            TCP_WRITE_QUEUE
+        };
+        let (read_tx, read_rx) = mpsc::channel(read_q);
+        let (write_tx, write_rx) = mpsc::channel(write_q);
         if backing.is_some() {
             // Pre-allocate map capacity before inserting into `self.sockets` so
             // `tcp_bufs.insert` below cannot OOM-panic after the socket is added.
@@ -371,7 +514,7 @@ impl OutboundStack {
             let prev = self.tcp_bufs.insert(handle, backing);
             debug_assert!(prev.is_none(), "recycled SocketHandle leaked prior backing");
         }
-        self.tcp_buf_budget.account_add(sock_buf, sock_buf);
+        self.tcp_buf_budget.account_add(rx_cap, tx_cap);
         self.tcp.insert(
             handle,
             TcpState {
@@ -387,11 +530,17 @@ impl OutboundStack {
                 write_rx,
                 out: VecDeque::new(),
                 pending_read: VecDeque::new(),
+                pending_read_buf: BytesMut::new(),
+                pending_read_queued_bytes: 0,
+                pending_read_cap: rx_cap.min(TCP_PENDING_READ_MAX_BYTES),
                 eof_sent: false,
                 graceful_close: false,
                 dead_since: None,
                 snap_txq: 0,
                 snap_txq_at: StdInstant::now(),
+                tx_pacer: self
+                    .tcp_tx_pacer_cfg
+                    .map(|cfg| TcpTxPacer::new(cfg, StdInstant::now())),
             },
         );
     }
@@ -444,6 +593,7 @@ impl OutboundStack {
         let handle = self.sockets.add(socket);
         let local = SocketAddr::new(
             self.src_v4
+                .or(self.src_v6)
                 .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), IpAddr::from),
             port,
         );
@@ -464,6 +614,7 @@ impl OutboundStack {
                 rx_dequeued: 0,
                 rx_sockbuf_dropped: 0,
                 closed: state_closed,
+                closing: false,
             },
         );
         let conn = UdpPacketConn {
@@ -494,6 +645,8 @@ impl OutboundStack {
     /// reach `Closed` — a memmove-free drain since `recv` only consumes.
     pub fn discard_socket_rx(st: &mut TcpState, socket: &mut tcp::Socket<'_>) {
         st.pending_read.clear();
+        st.pending_read_buf = BytesMut::new();
+        st.pending_read_queued_bytes = 0;
         while socket.can_recv() {
             if socket.recv(|data| (data.len(), ())).is_err() {
                 break;
@@ -534,10 +687,11 @@ impl OutboundStack {
 
         // Collected-handle iteration (D3): `heartbeat` needs `&mut`
         // access between sockets, which a live `&mut self.tcp` borrow
-        // forbids. Every socket is still serviced each pass — the
-        // heartbeat only interleaves wire-RX drains, never skips work.
-        let tcp_order: Vec<SocketHandle> = self.tcp.keys().copied().collect();
-        for handle in tcp_order {
+        // forbids. Reuse `self.tcp_order` to avoid per-pass heap churn.
+        let mut tcp_order = std::mem::take(&mut self.tcp_order);
+        tcp_order.clear();
+        tcp_order.extend(self.tcp.keys().copied());
+        for &handle in &tcp_order {
             heartbeat(device);
             let Some(st) = self.tcp.get_mut(&handle) else {
                 continue;
@@ -553,7 +707,12 @@ impl OutboundStack {
                 socket,
                 connect_limit,
             ) {
-                dead_tcp.push(handle);
+                // Only reap immediately once `local_endpoint()` is cleared;
+                // a freshly `abort()`ed socket keeps its tuple for one poll
+                // so smoltcp can emit its RST first.
+                if socket.local_endpoint().is_none() {
+                    dead_tcp.push(handle);
+                }
                 continue;
             }
             Self::pump_tcp_tx(
@@ -566,16 +725,34 @@ impl OutboundStack {
                 service_bytes,
             );
             Self::pump_tcp_rx(self.label, &self.name, handle, st, socket, service_bytes);
-            if !socket.is_open() {
+            // Reap `Closed` only after `local_endpoint()` clears (so locally
+            // aborted sockets emit their RST on the next poll), and reap
+            // `TimeWait` immediately once `pending_read` is drained (never
+            // pinning ports/slots/buffers for smoltcp's 60s TimeWait window).
+            let state = socket.state();
+            let ready_to_reap = match state {
+                tcp::State::Closed => socket.local_endpoint().is_none(),
+                tcp::State::TimeWait => {
+                    !st.has_pending_read()
+                        || st.read_tx.is_closed()
+                        || st
+                            .dead_since
+                            .is_some_and(|t| t.elapsed() >= TCP_ORPHAN_GRACE)
+                }
+                _ => !socket.is_open(),
+            };
+            if state == tcp::State::TimeWait && !ready_to_reap {
+                st.dead_since.get_or_insert_with(StdInstant::now);
+            }
+            if ready_to_reap {
                 debug!(
                     "{} {}: TCP {handle:?} dead (state {:?})",
-                    self.label,
-                    self.name,
-                    socket.state()
+                    self.label, self.name, state
                 );
                 dead_tcp.push(handle);
             }
         }
+        self.tcp_order = tcp_order;
 
         for handle in dead_tcp {
             if let Some(mut st) = self.tcp.remove(&handle) {
@@ -619,9 +796,18 @@ impl OutboundStack {
         let Some(p) = st.pending.as_ref() else {
             return true;
         };
+        // Cancelled dialer (timeout, Happy Eyeballs loser, dropped future):
+        // release port/slot/buffer budget immediately instead of waiting out
+        // `connect_limit`.
+        if p.reply.is_closed() {
+            let _ = st.pending.take();
+            socket.abort();
+            return false;
+        }
         let state = socket.state();
+        let established = matches!(state, tcp::State::Established | tcp::State::CloseWait);
         let failed = match state {
-            tcp::State::Established => false,
+            tcp::State::Established | tcp::State::CloseWait => false,
             tcp::State::Closed => true,
             _ => p.created.elapsed() >= connect_limit,
         };
@@ -638,21 +824,10 @@ impl OutboundStack {
             socket.abort();
             return false;
         }
-        if state == tcp::State::Established {
-            debug!("{label} {name}: TCP {handle:?} established");
+        if established {
+            debug!("{label} {name}: TCP {handle:?} established ({state:?})");
             let p = st.pending.take().expect("pending checked is_some above");
-            let stream = WgStream {
-                remote: p.display,
-                rx: p.read_rx,
-                tx: p.write_tx,
-                wake: Arc::clone(wake),
-                pending_read: None,
-                pending_write: None,
-                write_reserve: None,
-                write_permit: None,
-                read_eof: false,
-                write_done: false,
-            };
+            let stream = WgStream::new(p.display, p.read_rx, p.write_tx, Arc::clone(wake));
             let _ = p.reply.send(Ok(Box::new(stream) as Box<dyn ProxyConn>));
         }
         true
@@ -669,24 +844,56 @@ impl OutboundStack {
         socket: &mut tcp::Socket<'_>,
         service_bytes: &mut usize,
     ) {
-        while st.out.len() < TCP_WRITE_QUEUE {
-            match st.write_rx.try_recv() {
-                Ok(io) => st.out.push_back(io),
-                Err(_) => break,
-            }
-        }
-        let conn_gone = st.write_rx.is_closed() && st.write_rx.is_empty();
-        if conn_gone
-            && !st.graceful_close
-            && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
-        {
-            debug!("{label} {name}: TCP {handle:?} conn_gone → Close");
-            st.out.push_back(TcpIo::Close);
-        }
+        const TCP_PACED_OUT_PREFETCH: usize = 4;
+        let out_cap = if st.tx_pacer.is_some() {
+            TCP_PACED_OUT_PREFETCH
+        } else {
+            TCP_WRITE_QUEUE
+        };
 
-        while let Some(front) = st.out.front_mut() {
+        let now = StdInstant::now();
+        let mut pacer_budget = st
+            .tx_pacer
+            .as_mut()
+            .map_or(usize::MAX, |p| p.begin_pass(socket.send_queue(), now));
+        let mut injected = 0usize;
+        let mut close_handled = !socket.is_open();
+
+        loop {
+            while st.out.len() < out_cap {
+                match st.write_rx.try_recv() {
+                    Ok(io) => st.out.push_back(io),
+                    Err(_) => break,
+                }
+            }
+            if !close_handled
+                && st.write_rx.is_closed()
+                && st.write_rx.is_empty()
+                && !st.graceful_close
+                && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
+            {
+                debug!("{label} {name}: TCP {handle:?} conn_gone → Close");
+                st.out.push_back(TcpIo::Close);
+                close_handled = true;
+            }
+            let Some(front) = st.out.front_mut() else {
+                break;
+            };
             match front {
                 TcpIo::Data(b) => {
+                    // Never feed an empty slice to `send_slice`: smoltcp
+                    // returns `Ok(0)` and would wedge the queue forever.
+                    if b.is_empty() {
+                        st.out.pop_front();
+                        continue;
+                    }
+                    // If the socket can no longer send (e.g. FinWait1/Closing/
+                    // TimeWait) after establishment, drop unreachable queued
+                    // Data so a trailing Close/Shutdown can execute promptly.
+                    if st.pending.is_none() && !socket.may_send() {
+                        st.out.pop_front();
+                        continue;
+                    }
                     if !socket.can_send() {
                         note_count(
                             &mut stats.tcp_tx_stall,
@@ -699,7 +906,11 @@ impl OutboundStack {
                         );
                         break;
                     }
-                    match socket.send_slice(b) {
+                    if pacer_budget == 0 {
+                        break;
+                    }
+                    let cap = b.len().min(pacer_budget);
+                    match socket.send_slice(&b[..cap]) {
                         Ok(0) | Err(_) => {
                             debug!(
                                 "{label} {name}: TCP {handle:?} send_slice failed (state {:?})",
@@ -709,6 +920,8 @@ impl OutboundStack {
                         }
                         Ok(n) => {
                             *service_bytes += n;
+                            injected += n;
+                            pacer_budget -= n;
                             b.advance(n);
                             if b.is_empty() {
                                 st.out.pop_front();
@@ -727,9 +940,14 @@ impl OutboundStack {
                     if !st.graceful_close {
                         socket.abort();
                     }
+                    close_handled = true;
                     st.out.pop_front();
                 }
             }
+        }
+
+        if let Some(p) = st.tx_pacer.as_mut() {
+            p.finish_pass(socket.send_queue(), injected, now);
         }
     }
 
@@ -743,48 +961,136 @@ impl OutboundStack {
         socket: &mut tcp::Socket<'_>,
         service_bytes: &mut usize,
     ) {
-        while let Some(ev) = st.pending_read.pop_front() {
-            match st.read_tx.try_send(ev) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(ev)) => {
-                    st.pending_read.push_front(ev);
-                    break;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    Self::discard_socket_rx(st, socket);
-                    break;
+        if st.read_tx.is_closed() {
+            Self::discard_socket_rx(st, socket);
+        } else {
+            while let Some(ev) = st.pending_read.pop_front() {
+                let ev_len = stream_event_len(&ev);
+                match st.read_tx.try_send(ev) {
+                    Ok(()) => {
+                        st.pending_read_queued_bytes =
+                            st.pending_read_queued_bytes.saturating_sub(ev_len);
+                    }
+                    Err(mpsc::error::TrySendError::Full(ev)) => {
+                        st.pending_read.push_front(ev);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Self::discard_socket_rx(st, socket);
+                        break;
+                    }
                 }
             }
-        }
-        while socket.can_recv() && st.pending_read.is_empty() {
-            let chunk = socket.recv(|data| {
-                let n = data.len().min(TCP_READ_CHUNK);
-                // STRUCTURAL COPY (perf-7 memcpy #6): smoltcp's `recv` closure
-                // yields a borrowed slice into the socket ring buffer.
-                (n, StreamEvent::Data(Bytes::copy_from_slice(&data[..n])))
-            });
-            match chunk {
-                Ok(ev) => {
-                    if let StreamEvent::Data(b) = &ev {
-                        *service_bytes += b.len();
+
+            if st.pending_read.is_empty()
+                && !st.pending_read_buf.is_empty()
+                && !st.read_tx.is_closed()
+                && st.read_tx.capacity() > 0
+            {
+                while st.pending_read_buf.len() < TCP_READ_CHUNK && socket.can_recv() {
+                    let want = TCP_READ_CHUNK - st.pending_read_buf.len();
+                    let pulled = socket
+                        .recv(|data| {
+                            let n = data.len().min(want);
+                            st.pending_read_buf.extend_from_slice(&data[..n]);
+                            (n, n)
+                        })
+                        .unwrap_or(0);
+                    if pulled == 0 {
+                        break;
                     }
-                    match st.read_tx.try_send(ev) {
+                    *service_bytes += pulled;
+                }
+                if st.read_tx.capacity() > 0 {
+                    let chunk = st.pending_read_buf.split().freeze();
+                    st.pending_read_buf = BytesMut::new();
+                    match st.read_tx.try_send(StreamEvent::Data(chunk)) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(ev)) => {
+                            st.pending_read_queued_bytes += stream_event_len(&ev);
                             st.pending_read.push_back(ev);
-                            break;
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             Self::discard_socket_rx(st, socket);
-                            break;
                         }
                     }
                 }
-                Err(_) => break,
+            }
+
+            while !st.has_pending_read()
+                && !st.read_tx.is_closed()
+                && st.read_tx.capacity() > 0
+                && socket.can_recv()
+            {
+                let Some(chunk) = recv_coalesced_tcp_chunk(socket) else {
+                    break;
+                };
+                *service_bytes += chunk.len();
+                match st.read_tx.try_send(StreamEvent::Data(chunk)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(StreamEvent::Data(b))) => {
+                        if b.len() >= TCP_READ_CHUNK {
+                            st.pending_read_queued_bytes += b.len();
+                            st.pending_read.push_back(StreamEvent::Data(b));
+                        } else {
+                            st.pending_read_buf.extend_from_slice(&b);
+                        }
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Full(ev)) => {
+                        st.pending_read.push_back(ev);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Self::discard_socket_rx(st, socket);
+                        break;
+                    }
+                }
+            }
+
+            while !st.read_tx.is_closed()
+                && socket.can_recv()
+                && st.pending_read_queued_bytes + st.pending_read_buf.len() < st.pending_read_cap
+            {
+                let budget = st.pending_read_cap
+                    - (st.pending_read_queued_bytes + st.pending_read_buf.len());
+                let want = (TCP_READ_CHUNK - st.pending_read_buf.len()).min(budget);
+                if want == 0 {
+                    break;
+                }
+                if st.pending_read_buf.capacity() == 0 {
+                    st.pending_read_buf
+                        .reserve(TCP_READ_CHUNK.min(st.pending_read_cap));
+                }
+                let pulled = socket
+                    .recv(|data| {
+                        let n = data.len().min(want);
+                        st.pending_read_buf.extend_from_slice(&data[..n]);
+                        (n, n)
+                    })
+                    .unwrap_or(0);
+                if pulled == 0 {
+                    break;
+                }
+                *service_bytes += pulled;
+                if st.pending_read_buf.len() >= TCP_READ_CHUNK {
+                    let chunk = st.pending_read_buf.split_to(TCP_READ_CHUNK).freeze();
+                    st.pending_read_queued_bytes += chunk.len();
+                    st.pending_read.push_back(StreamEvent::Data(chunk));
+                }
             }
         }
 
-        if !st.eof_sent && st.pending.is_none() && !socket.can_recv() && !socket.may_recv() {
+        // Only emit `StreamEvent::Closed` once both `pending_read` and
+        // `pending_read_buf` are completely drained — otherwise a concurrent
+        // reader popping one slot on multi-thread Tokio would receive `Closed`
+        // ahead of buffered tail data.
+        if !st.eof_sent
+            && st.pending.is_none()
+            && !st.has_pending_read()
+            && !socket.can_recv()
+            && !socket.may_recv()
+        {
             debug!(
                 "{label} {name}: TCP {handle:?} eof (state {:?})",
                 socket.state()
@@ -819,8 +1125,10 @@ impl OutboundStack {
         let src_v6 = self.src_v6;
         let mut dead_udp: Vec<SocketHandle> = Vec::new();
 
-        let udp_order: Vec<SocketHandle> = self.udp.keys().copied().collect();
-        for handle in udp_order {
+        let mut udp_order = std::mem::take(&mut self.udp_order);
+        udp_order.clear();
+        udp_order.extend(self.udp.keys().copied());
+        for &handle in &udp_order {
             heartbeat(device);
             let Some(st) = self.udp.get_mut(&handle) else {
                 continue;
@@ -841,7 +1149,6 @@ impl OutboundStack {
                 self.label,
                 &self.name,
                 &mut self.stats,
-                &mut self.udp_scratch,
                 handle,
                 st,
                 socket,
@@ -852,10 +1159,21 @@ impl OutboundStack {
                 .closed
                 .as_ref()
                 .is_some_and(|bit| bit.load(Ordering::Relaxed));
-            if conn_gone {
-                dead_udp.push(handle);
+            if conn_gone || st.closing {
+                let already_closing = st.closing;
+                st.closing = true;
+                st.write_rx.close();
+                // Keep the socket alive across at most one `poll_stack()` if
+                // final datagrams are still queued in smoltcp's TX buffer so
+                // `write_packet` + immediate `close()`/`Drop` never drops
+                // the trailing datagram (e.g. QUIC CONNECTION_CLOSE), while
+                // unroutable datagrams cannot pin the socket forever.
+                if already_closing || socket.send_queue() == 0 {
+                    dead_udp.push(handle);
+                }
             }
         }
+        self.udp_order = udp_order;
 
         for handle in dead_udp {
             if let Some(st) = self.udp.remove(&handle) {
@@ -880,12 +1198,15 @@ impl OutboundStack {
         socket: &mut udp::Socket<'_>,
         service_bytes: &mut usize,
     ) -> bool {
-        let mut conn_gone = false;
+        let mut conn_gone = st.closing;
         if st
             .closed
             .as_ref()
             .is_some_and(|bit| bit.load(Ordering::Relaxed))
         {
+            // Explicit `close()` on a `udp_close_reaps` transport is an
+            // immediate abort/reclaim: close `write_rx` ahead of draining so
+            // parked writers fail immediately instead of enqueueing more data.
             st.write_rx.close();
             conn_gone = true;
         }
@@ -955,15 +1276,10 @@ impl OutboundStack {
         conn_gone
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "disjoint field borrows of OutboundStack alongside smoltcp socket"
-    )]
     fn pump_udp_rx(
         label: &str,
         name: &str,
         stats: &mut DropStats,
-        udp_scratch: &mut [u8],
         handle: SocketHandle,
         st: &mut UdpState,
         socket: &mut udp::Socket<'_>,
@@ -983,14 +1299,18 @@ impl OutboundStack {
             );
         }
         while socket.can_recv() {
-            match socket.recv_slice(udp_scratch) {
-                Ok((n, meta)) => {
+            // Zero-copy `socket.recv()` avoids both an intermediate
+            // `udp_scratch` copy and silent `RecvError::Truncated` drops
+            // when a peer sends an inner UDP payload larger than `inner_mtu`.
+            match socket.recv() {
+                Ok((payload, meta)) => {
+                    let n = payload.len();
                     st.rx_dequeued += 1;
                     *service_bytes += n;
                     let src = SocketAddr::new(meta.endpoint.addr.into(), meta.endpoint.port);
-                    // STRUCTURAL COPY (perf-7 memcpy #6): `recv_slice` fills
-                    // `udp_scratch` and the conn channel needs an owned payload.
-                    let data = Bytes::copy_from_slice(&udp_scratch[..n]);
+                    // STRUCTURAL COPY (perf-7 memcpy #6): smoltcp's `recv()`
+                    // yields a borrowed slice into the socket ring buffer.
+                    let data = Bytes::copy_from_slice(payload);
                     match st.read_tx.try_send((data, src)) {
                         Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1019,7 +1339,8 @@ impl OutboundStack {
     /// caller's heartbeat keeps the wire serviced while a deep burst
     /// runs. An ingress-only poll reports `PollResult::None`, so the
     /// quiet exit must also check `rx_hold` — leftover holds resume
-    /// next iteration instead of waiting a pass.
+    /// next iteration instead of waiting a pass (unless `rx_queue` is
+    /// already full because `paired_tx_cap` stalled ingress).
     pub fn poll_stack(
         &mut self,
         device: &mut ChannelDevice,
@@ -1040,7 +1361,10 @@ impl OutboundStack {
                         break;
                     }
                 }
-                smoltcp::iface::PollResult::None if device.rx_hold.is_empty() => {
+                smoltcp::iface::PollResult::None
+                    if device.rx_hold.is_empty()
+                        || device.rx_queue.len() >= crate::RX_INGRESS_CAP =>
+                {
                     break;
                 }
                 smoltcp::iface::PollResult::None => {}
@@ -1110,12 +1434,12 @@ impl OutboundStack {
                 .count() as u64;
             let socket = self.sockets.get::<udp::Socket>(*handle);
             // An upper bound on datagrams alive inside the rx buffer:
-            // slot count, or payload bytes (each datagram ≥ 1 B).
-            // Only the excess over both queues is a confirmed drop —
-            // the bound never over-counts, so the gate under-reports
-            // rather than invents loss.
+            // slot count (at least 1 when `can_recv()`, even for 0-byte
+            // UDP datagrams whose `recv_queue()` payload byte count is 0).
             let in_socket = if socket.can_recv() {
-                socket.packet_recv_capacity().min(socket.recv_queue()) as u64
+                socket
+                    .packet_recv_capacity()
+                    .min(socket.recv_queue().max(1)) as u64
             } else {
                 0
             };
@@ -1224,11 +1548,13 @@ impl OutboundStack {
         self.stats.rx_queue_max = 0;
     }
 
-    /// smoltcp's next timer deadline, for the caller's park decision.
+    /// smoltcp's next timer deadline, preserving microsecond precision so
+    /// sub-millisecond delayed-ACK windows (`1..999 µs`) park cleanly instead
+    /// of truncating to `Duration::ZERO` and busy-spinning the actor loop.
     pub fn poll_delay(&mut self, now: SmolInstant) -> Option<Duration> {
         self.iface
             .poll_delay(now, &self.sockets)
-            .map(|d| Duration::from_millis(d.total_millis()))
+            .map(Duration::from)
     }
 
     /// Test/diagnostic accessor for the gate counters.
@@ -1295,7 +1621,8 @@ impl ProxyPacketConn for UdpPacketConn {
                 self.label
             )));
         }
-        let ip = addr.ip();
+        let ip = addr.ip().to_canonical();
+        let canonical_addr = SocketAddr::new(ip, addr.port());
         let family_ok = match ip {
             IpAddr::V4(_) => self.has_v4,
             IpAddr::V6(_) => self.has_v6,
@@ -1330,7 +1657,7 @@ impl ProxyPacketConn for UdpPacketConn {
         self.tx
             .send(UdpIo::SendTo {
                 data: Bytes::copy_from_slice(buf),
-                addr: *addr,
+                addr: canonical_addr,
             })
             .await
             .map_err(|_| MeowError::Proxy(format!("{} udp: session closed", self.label)))?;
@@ -1363,9 +1690,68 @@ impl ProxyPacketConn for UdpPacketConn {
 
 impl Drop for UdpPacketConn {
     fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::Relaxed) {
-            let _ = self.tx.try_send(UdpIo::Close);
-            self.wake.notify_one();
+        // Do NOT set `self.closed` here: dropping `self.tx` signals orderly
+        // `Disconnected` AFTER already-queued `SendTo` datagrams drain and
+        // flush through `poll_stack()`. Only explicit `close()` sets
+        // `self.closed` for immediate full-queue abort/reclaim.
+        self.wake.notify_one();
+    }
+}
+
+/// Payload byte length of a [`StreamEvent`] (`0` for `Closed`).
+#[inline]
+#[must_use]
+pub fn stream_event_len(ev: &StreamEvent) -> usize {
+    match ev {
+        StreamEvent::Data(b) => b.len(),
+        StreamEvent::Closed => 0,
+    }
+}
+
+/// Pull up to [`TCP_READ_CHUNK`] contiguous in-order bytes from `socket`,
+/// coalescing across a `smoltcp` ring-buffer wrap in one allocation so a single
+/// `read_tx` slot carries the full available slab instead of splitting into a
+/// short tail slice plus wrapped head slice.
+pub fn recv_coalesced_tcp_chunk(socket: &mut tcp::Socket<'_>) -> Option<Bytes> {
+    let target = socket.recv_queue().min(TCP_READ_CHUNK);
+    if target == 0 {
+        return None;
+    }
+    let first = socket
+        .recv(|data| {
+            let n = data.len().min(target);
+            if n == target {
+                // STRUCTURAL COPY (perf-7 memcpy #6): smoltcp's `recv` closure
+                // yields a borrowed slice into the socket ring buffer.
+                (n, Ok(Bytes::copy_from_slice(&data[..n])))
+            } else {
+                let mut buf = BytesMut::with_capacity(target);
+                buf.extend_from_slice(&data[..n]);
+                (n, Err(buf))
+            }
+        })
+        .ok()?;
+    match first {
+        Ok(bytes) => Some(bytes),
+        Err(mut buf) => {
+            while buf.len() < target && socket.can_recv() {
+                let rem = target - buf.len();
+                let pulled = socket
+                    .recv(|data| {
+                        let n = data.len().min(rem);
+                        buf.extend_from_slice(&data[..n]);
+                        (n, n)
+                    })
+                    .unwrap_or(0);
+                if pulled == 0 {
+                    break;
+                }
+            }
+            if buf.is_empty() {
+                None
+            } else {
+                Some(buf.freeze())
+            }
         }
     }
 }
@@ -1397,6 +1783,7 @@ mod tests {
                 label: "test",
                 name: "t".into(),
                 tcp_socket_buf: 4096,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
                 src_v6: None,
@@ -1563,6 +1950,7 @@ mod tests {
                 label: "test",
                 name: "t".into(),
                 tcp_socket_buf: 4096,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
                 src_v6: None,
@@ -1612,6 +2000,7 @@ mod tests {
                 label: "test",
                 name: "t".into(),
                 tcp_socket_buf: 4096,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
                 src_v6: Some("2001:db8::2".parse().unwrap()),
@@ -1685,6 +2074,7 @@ mod tests {
                 label: "wireguard",
                 name: "test".into(),
                 tcp_socket_buf: TCP_SOCKET_BUF,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
                 src_v6: None,
@@ -1709,7 +2099,8 @@ mod tests {
             "16 concurrent dials should taper below naive 128 MiB, got {peak}"
         );
         assert!(peak > 0);
-        // Abort every socket and let service_tcp_sockets reap them.
+        // Abort every socket, run poll_stack so smoltcp transmits RSTs and
+        // clears tuples, then let service_tcp_sockets reap them.
         for &h in &stack.tcp.keys().copied().collect::<Vec<_>>() {
             stack.sockets.get_mut::<tcp::Socket>(h).abort();
         }
@@ -1720,10 +2111,483 @@ mod tests {
             &mut service_bytes,
             &mut |_| {},
         );
+        // Aborted sockets stay alive for one poll so smoltcp can emit RSTs.
+        stack.poll_stack(&mut device, SmolInstant::ZERO, &mut |_| {});
+        stack.service_sockets(
+            &mut device,
+            Duration::from_secs(10),
+            &mut service_bytes,
+            &mut |_| {},
+        );
         assert!(stack.tcp.is_empty());
         assert_eq!(stack.tcp_buf_budget.live_bytes(), 0);
         assert!(stack.tcp_bufs.is_empty());
         drop(replies);
+    }
+
+    #[test]
+    fn udp_bind_uses_ipv6_local_addr_on_v6_only_tunnel() {
+        let mut device = ChannelDevice::new(1280);
+        let v6 = smoltcp::wire::IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let mut iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut device,
+            SmolInstant::ZERO,
+        );
+        iface.update_ip_addrs(|a| {
+            a.push(smoltcp::wire::IpCidr::new(v6, 128)).unwrap();
+        });
+        let mut stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "wireguard",
+                name: "v6".into(),
+                tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                tcp_tx_socket_buf: None,
+                inner_mtu: 1280,
+                src_v4: None,
+                src_v6: Some(v6),
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+        let (tx, rx) = oneshot::channel();
+        stack.udp_bind(Arc::new(vec!["::/0".parse().unwrap()]), false, true, tx);
+        let conn = rx.blocking_recv().unwrap().unwrap();
+        assert!(conn.local_addr().unwrap().is_ipv6());
+    }
+
+    #[test]
+    fn udp_close_flushes_queued_datagram_before_reap() {
+        let mut device = ChannelDevice::new(1420);
+        let v4 = smoltcp::wire::IpAddress::v4(10, 0, 0, 2);
+        let mut iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut device,
+            SmolInstant::ZERO,
+        );
+        iface.update_ip_addrs(|a| {
+            a.push(smoltcp::wire::IpCidr::new(v4, 32)).unwrap();
+        });
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 0, 2))
+            .unwrap();
+        let mut stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "wireguard",
+                name: "udp-flush".into(),
+                tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                tcp_tx_socket_buf: None,
+                inner_mtu: 1356,
+                src_v4: Some(v4),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+        let (tx, rx) = oneshot::channel();
+        stack.udp_bind(
+            Arc::new(vec!["0.0.0.0/0".parse().unwrap()]),
+            true,
+            false,
+            tx,
+        );
+        let conn = rx.blocking_recv().unwrap().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            conn.write_packet(b"final-dgram", &"1.1.1.1:53".parse().unwrap())
+                .await
+                .unwrap();
+        });
+        drop(conn);
+
+        let mut service_bytes = 0usize;
+        stack.service_sockets(
+            &mut device,
+            Duration::from_secs(10),
+            &mut service_bytes,
+            &mut |_| {},
+        );
+        // Socket stays alive one poll so `final-dgram` is actually emitted.
+        assert_eq!(stack.udp.len(), 1);
+        stack.poll_stack(&mut device, SmolInstant::ZERO, &mut |_| {});
+        assert!(
+            !device.tx_queue.is_empty(),
+            "final datagram must reach device.tx_queue before socket reap"
+        );
+        stack.service_sockets(
+            &mut device,
+            Duration::from_secs(10),
+            &mut service_bytes,
+            &mut |_| {},
+        );
+        assert!(
+            stack.udp.is_empty(),
+            "socket must reap once send_queue drains"
+        );
+    }
+
+    #[tokio::test]
+    async fn time_wait_reaps_immediately_after_pending_read_drains() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut c_dev = ChannelDevice::new(1420);
+        let c_ip = smoltcp::wire::IpAddress::v4(10, 0, 0, 2);
+        let s_ip = smoltcp::wire::IpAddress::v4(10, 0, 0, 1);
+        let mut c_iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut c_dev,
+            SmolInstant::ZERO,
+        );
+        c_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(c_ip, 24)).unwrap());
+        c_iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 0, 1))
+            .unwrap();
+        let mut stack = OutboundStack::new(
+            c_iface,
+            OutboundConfig {
+                label: "wireguard",
+                name: "tw".into(),
+                tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                tcp_tx_socket_buf: None,
+                inner_mtu: 1356,
+                src_v4: Some(c_ip),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+
+        let mut s_dev = ChannelDevice::new(1420);
+        let mut s_iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut s_dev,
+            SmolInstant::ZERO,
+        );
+        s_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(s_ip, 24)).unwrap());
+        let mut s_sockets = SocketSet::new(vec![]);
+        let mut s_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        s_sock.listen(80).unwrap();
+        let s_h = s_sockets.add(s_sock);
+
+        let pump_pair = |stack: &mut OutboundStack,
+                         c_dev: &mut ChannelDevice,
+                         s_iface: &mut Interface,
+                         s_dev: &mut ChannelDevice,
+                         s_sockets: &mut SocketSet<'_>| {
+            let mut sb = 0usize;
+            for _ in 0..8 {
+                stack.service_sockets(c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+                stack.poll_stack(c_dev, SmolInstant::ZERO, &mut |_| {});
+                while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                    s_dev.push_rx(Bytes::from(pkt));
+                }
+                s_dev.fill_rx_queue();
+                s_iface.poll(SmolInstant::ZERO, s_dev, s_sockets);
+                while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                    c_dev.push_rx(Bytes::from(pkt));
+                }
+            }
+        };
+
+        let (tx, rx) = oneshot::channel();
+        stack.dial_tcp("10.0.0.1:80".parse().unwrap(), "srv".into(), tx);
+        pump_pair(
+            &mut stack,
+            &mut c_dev,
+            &mut s_iface,
+            &mut s_dev,
+            &mut s_sockets,
+        );
+        let mut conn = rx.await.unwrap().unwrap();
+        let h = *stack.tcp.keys().next().expect("active flow");
+
+        // Active close from client, then server sends tail bytes + FIN so
+        // client enters TimeWait with a live `local_endpoint()`.
+        conn.shutdown().await.unwrap();
+        pump_pair(
+            &mut stack,
+            &mut c_dev,
+            &mut s_iface,
+            &mut s_dev,
+            &mut s_sockets,
+        );
+        {
+            let s = s_sockets.get_mut::<tcp::Socket>(s_h);
+            s.send_slice(b"tail-bytes").unwrap();
+            s.close();
+        }
+        // Saturate `pending_read` by parking an item in it and verifying
+        // TimeWait stays alive until drained, then reaps immediately.
+        stack
+            .tcp
+            .get_mut(&h)
+            .unwrap()
+            .pending_read
+            .push_back(StreamEvent::Data(Bytes::from_static(b"buffered-")));
+        pump_pair(
+            &mut stack,
+            &mut c_dev,
+            &mut s_iface,
+            &mut s_dev,
+            &mut s_sockets,
+        );
+        assert!(
+            stack.tcp.is_empty(),
+            "once pending_read drains into the channel, TimeWait must reap immediately instead of waiting 60s"
+        );
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"buffered-tail-bytes");
+    }
+
+    #[test]
+    fn poll_delay_preserves_sub_millisecond_ack_delay_without_zero_truncation() {
+        let mut c_dev = ChannelDevice::new(1420);
+        let c_ip = smoltcp::wire::IpAddress::v4(10, 0, 0, 2);
+        let s_ip = smoltcp::wire::IpAddress::v4(10, 0, 0, 1);
+        let mut c_iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut c_dev,
+            SmolInstant::ZERO,
+        );
+        c_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(c_ip, 24)).unwrap());
+        c_iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 0, 1))
+            .unwrap();
+        let mut stack = OutboundStack::new(
+            c_iface,
+            OutboundConfig {
+                label: "tailscale",
+                name: "subms".into(),
+                tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                tcp_tx_socket_buf: None,
+                inner_mtu: 1356,
+                src_v4: Some(c_ip),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+
+        let mut s_dev = ChannelDevice::new(1420);
+        let mut s_iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut s_dev,
+            SmolInstant::ZERO,
+        );
+        s_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(s_ip, 24)).unwrap());
+        let mut s_sockets = SocketSet::new(vec![]);
+        let mut s_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        s_sock.listen(80).unwrap();
+        let s_h = s_sockets.add(s_sock);
+
+        let (tx, _rx) = oneshot::channel();
+        stack.dial_tcp("10.0.0.1:80".parse().unwrap(), "srv".into(), tx);
+        let mut sb = 0usize;
+        for _ in 0..6 {
+            stack.service_sockets(&mut c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+            stack.poll_stack(&mut c_dev, SmolInstant::ZERO, &mut |_| {});
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                s_dev.push_rx(Bytes::from(pkt));
+            }
+            s_dev.fill_rx_queue();
+            s_iface.poll(SmolInstant::ZERO, &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+        }
+
+        // Deliver one payload segment to trigger smoltcp's 1 ms delayed-ACK timer,
+        // then query `poll_delay` 400 µs later (600 µs remaining < 1 ms).
+        s_sockets
+            .get_mut::<tcp::Socket>(s_h)
+            .send_slice(b"one-seg")
+            .unwrap();
+        s_iface.poll(SmolInstant::from_micros(100), &mut s_dev, &mut s_sockets);
+        while let Some(pkt) = s_dev.tx_queue.pop_front() {
+            c_dev.push_rx(Bytes::from(pkt));
+        }
+        stack.poll_stack(&mut c_dev, SmolInstant::from_micros(100), &mut |_| {});
+
+        let rem = stack
+            .poll_delay(SmolInstant::from_micros(500))
+            .expect("1 ms delayed-ACK timer active");
+        assert_eq!(rem, Duration::from_micros(600));
+    }
+
+    #[tokio::test]
+    async fn pump_tcp_rx_coalesces_wrapped_ring_and_backpressured_chunks_before_eof() {
+        use tokio::io::AsyncReadExt;
+
+        let c_ip = IpAddress::v4(10, 0, 0, 2);
+        let s_ip = IpAddress::v4(10, 0, 0, 1);
+        let mut c_dev = ChannelDevice::new(1420);
+        let mut c_iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut c_dev,
+            SmolInstant::ZERO,
+        );
+        c_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(c_ip, 24)).unwrap());
+        let mut stack = OutboundStack::new(
+            c_iface,
+            OutboundConfig {
+                label: "tailscale",
+                name: "rx-coalesce".into(),
+                tcp_socket_buf: 512 * 1024,
+                tcp_tx_socket_buf: Some(256 * 1024),
+                inner_mtu: 1356,
+                src_v4: Some(c_ip),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+
+        let mut s_dev = ChannelDevice::new(1420);
+        let mut s_iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut s_dev,
+            SmolInstant::ZERO,
+        );
+        s_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(s_ip, 24)).unwrap());
+        let mut s_sockets = SocketSet::new(vec![]);
+        let mut s_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+        );
+        s_sock.listen(80).unwrap();
+        let s_h = s_sockets.add(s_sock);
+
+        let (tx, rx) = oneshot::channel();
+        stack.dial_tcp("10.0.0.1:80".parse().unwrap(), "srv".into(), tx);
+        let mut sb = 0usize;
+        let mut t_us = 0i64;
+        for _ in 0..6 {
+            stack.service_sockets(&mut c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                s_dev.push_rx(Bytes::from(pkt));
+            }
+            s_dev.fill_rx_queue();
+            s_iface.poll(SmolInstant::from_micros(t_us), &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+            t_us += 100;
+        }
+        let mut conn = rx.await.unwrap().unwrap();
+        let (&c_h, _) = stack.tcp.iter().next().unwrap();
+
+        // Push 200 small 1,240 B writes one pass at a time without reading from
+        // `conn` so all 64 `read_tx` slots fill up, then feed another ~168 KiB
+        // across the ring wrap to exercise backpressure coalescing.
+        let mut expected = Vec::new();
+        for i in 0..200u32 {
+            let mut seg = vec![0u8; 1240];
+            for (j, b) in seg.iter_mut().enumerate() {
+                *b = ((i as usize * 31 + j * 17) & 0xff) as u8;
+            }
+            let sent = s_sockets
+                .get_mut::<tcp::Socket>(s_h)
+                .send_slice(&seg)
+                .unwrap();
+            assert_eq!(sent, seg.len());
+            expected.extend_from_slice(&seg);
+            t_us += 200;
+            s_iface.poll(SmolInstant::from_micros(t_us), &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+            let _ = stack.drain_tcp_rx();
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            stack.service_sockets(&mut c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                s_dev.push_rx(Bytes::from(pkt));
+            }
+            s_dev.fill_rx_queue();
+            s_iface.poll(SmolInstant::from_micros(t_us), &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+        }
+
+        // Even with all 64 `read_tx` slots full, the backpressure coalescer
+        // kept `smoltcp`'s RX ring completely empty and coalesced the excess
+        // 1,240 B segments into full 64 KiB `pending_read` slabs.
+        assert_eq!(stack.tcp_socket(c_h).recv_queue(), 0);
+        let st = stack.tcp.get(&c_h).unwrap();
+        assert_eq!(st.read_tx.capacity(), 0);
+        assert!(st.has_pending_read());
+        for ev in &st.pending_read {
+            assert_eq!(stream_event_len(ev), TCP_READ_CHUNK);
+        }
+        assert!(!stack.has_ready_tcp_rx());
+
+        // Close server (`FIN`), then drain `conn` while pumping `stack`.
+        s_sockets.get_mut::<tcp::Socket>(s_h).close();
+        let mut received = Vec::with_capacity(expected.len());
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            t_us += 200;
+            s_iface.poll(SmolInstant::from_micros(t_us), &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+            let _ = stack.drain_tcp_rx();
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            stack.service_sockets(&mut c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                s_dev.push_rx(Bytes::from(pkt));
+            }
+            s_dev.fill_rx_queue();
+
+            match tokio::time::timeout(Duration::from_millis(5), conn.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => received.extend_from_slice(&buf[..n]),
+                Ok(Err(e)) => panic!("unexpected read error: {e}"),
+                Err(_) => {}
+            }
+        }
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+        assert_eq!(
+            stack
+                .tcp
+                .get(&c_h)
+                .map_or(0, |s| s.pending_read_buf.capacity()),
+            0
+        );
     }
 
     /// silence unused-import warnings for helpers used across tests

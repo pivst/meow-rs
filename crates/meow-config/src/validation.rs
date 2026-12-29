@@ -73,6 +73,10 @@ const MISPLACED_KEYS: &[(&str, &str)] = &[
         "global-client-fingerprint",
         "the top-level config (use 'client-fingerprint' on a proxies: entry)",
     ),
+    (
+        "health-check-lazy",
+        "the top-level config (use 'lazy' on a proxy-groups: or proxy-providers: health-check entry)",
+    ),
     ("global-ua", "the top-level config"),
     ("allow-inbound-loopback", "the top-level config"),
     ("disallow-inbound-private", "the top-level config"),
@@ -388,6 +392,45 @@ const HYSTERIA2_NODE_KEYS: &[&str] = &[
     "bbr-profile",
 ];
 
+const TUIC_NODE_KEYS: &[&str] = &[
+    "server",
+    "port",
+    "uuid",
+    "password",
+    "token",
+    "sni",
+    "disable-sni",
+    "skip-cert-verify",
+    "alpn",
+    "udp",
+    "udp-relay-mode",
+    "congestion-controller",
+    "heartbeat-interval",
+    "reduce-rtt",
+    "udp-over-stream",
+    "udp-over-stream-version",
+    // Accepted for mihomo parity; rejected or warn-ignored by the parser.
+    "ip",
+    "bbr-profile",
+    "request-timeout",
+    "fast-open",
+    "max-open-streams",
+    "cwnd",
+    "max-udp-relay-packet-size",
+    "name-cert-verify",
+    "fingerprint",
+    "cert-fingerprint",
+    "ca",
+    "ca-str",
+    "certificate",
+    "private-key",
+    "recv-window-conn",
+    "recv-window",
+    "disable-mtu-discovery",
+    "max-datagram-frame-size",
+    "ech-opts",
+];
+
 const WIREGUARD_NODE_KEYS: &[&str] = &[
     "server",
     "port",
@@ -461,6 +504,39 @@ const MASQUE_NODE_KEYS: &[&str] = &[
     "cwnd",
 ];
 
+const TAILSCALE_NODE_KEYS: &[&str] = &[
+    "control-url",
+    "login-server",
+    "auth-key",
+    "oauth-client-secret",
+    "state-file",
+    "state-dir",
+    "hostname",
+    "ephemeral",
+    "advertise-tags",
+    "skip-cert-verify",
+    "udp",
+    "ipv6",
+    "mtu",
+    "accept-routes",
+    "exit-node",
+    "exit-node-allow-lan-access",
+    "magic-dns",
+    "accept-search-domain",
+    "listen-port",
+    "port",
+    "control-dialer-proxy",
+    "derp-dialer-proxy",
+    "wg-dialer-proxy",
+    "on-demand",
+    "inbound",
+    "allow-inbound-lan",
+    "allow-inbound-loopback",
+    "advertise-routes",
+    "advertise-exit-node",
+    "allow-loopback-endpoints",
+];
+
 /// The known-key inventory for a `proxies:` entry's `type`, or `None`
 /// when the type is unrecognized (the leaf parse reports that separately;
 /// warning on every key would bury it).
@@ -477,10 +553,12 @@ fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
         "trusttunnel" => TRUSTTUNNEL_NODE_KEYS,
         "anytls" => ANYTLS_NODE_KEYS,
         "hysteria2" => HYSTERIA2_NODE_KEYS,
+        "tuic" => TUIC_NODE_KEYS,
         "vmess" => VMESS_NODE_KEYS,
         "snell" => SNELL_NODE_KEYS,
         "wireguard" | "WireGuard" => WIREGUARD_NODE_KEYS,
         "masque" => MASQUE_NODE_KEYS,
+        "tailscale" => TAILSCALE_NODE_KEYS,
         _ => return None,
     };
     Some(per_type)
@@ -742,6 +820,46 @@ mod masque_validation_tests {
             assert!(
                 keys.contains(&expected),
                 "MASQUE_NODE_KEYS missing '{expected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn known_node_keys_covers_tuic() {
+        let keys = known_node_keys("tuic").expect("tuic must be in known_node_keys");
+        for expected in [
+            "server",
+            "port",
+            "uuid",
+            "password",
+            "token",
+            "sni",
+            "disable-sni",
+            "skip-cert-verify",
+            "alpn",
+            "udp-relay-mode",
+            "congestion-controller",
+            "heartbeat-interval",
+            "reduce-rtt",
+            "udp-over-stream",
+            "udp-over-stream-version",
+            "fast-open",
+            "max-open-streams",
+            "cwnd",
+            "max-udp-relay-packet-size",
+            "bbr-profile",
+            "request-timeout",
+            "fingerprint",
+            "cert-fingerprint",
+            "ca",
+            "ca-str",
+            "certificate",
+            "private-key",
+            "ech-opts",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "TUIC_NODE_KEYS missing '{expected}'"
             );
         }
     }
