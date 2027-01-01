@@ -61,12 +61,13 @@ impl ProviderUsage {
 
     fn touch(&self, now: Instant) {
         // Concurrent dials may publish their timestamps out of order.
-        self.last
-            .fetch_max(self.stamp(now, true), Ordering::Relaxed);
+        // For group usage, publish before checking wake_on_use in the
+        // same total order as the supervisor's arm-then-check pair.
+        self.last.fetch_max(self.stamp(now, true), Ordering::SeqCst);
     }
 
     pub fn used_within(&self, interval: Duration) -> bool {
-        let last = self.last.load(Ordering::Relaxed);
+        let last = self.last.load(Ordering::SeqCst);
         if last == 0 {
             return false;
         }
@@ -231,6 +232,17 @@ impl DialFailureTracker {
     }
 
     fn select(&self, member: &Arc<dyn Proxy>) {
+        // Common case: the selected incumbent has not changed; avoid an
+        // exclusive write lock and Weak refcount churn on every TCP dial.
+        if self
+            .selection
+            .read()
+            .member
+            .as_ref()
+            .is_some_and(|old| std::ptr::addr_eq(old.as_ptr(), Arc::as_ptr(member)))
+        {
+            return;
+        }
         let mut selection = self.selection.write();
         let next = Arc::downgrade(member);
         if selection
@@ -282,7 +294,7 @@ impl DialFailureTracker {
         // `record_delay(0)` marks it dead (or the delay API does). Groups
         // with probing disabled (`interval: 0`) have no such bound, the
         // same shape mihomo's ErrNotSupport exemption already carries.
-        if err.is_capability_error() || err.is_local_resource_error() {
+        if err.is_capability_error() || err.is_local_resource_error() || err.is_local_self_dial() {
             return false;
         }
         // mihomo escalates immediately on "connection refused" and leaves the
@@ -344,7 +356,7 @@ pub(super) fn record_dial_failure(
     if exempt(member.adapter_type()) {
         return;
     }
-    if err.is_capability_error() || err.is_local_resource_error() {
+    if err.is_capability_error() || err.is_local_resource_error() || err.is_local_self_dial() {
         return;
     }
     if tracker.on_failure(err) {
@@ -1315,7 +1327,10 @@ fn record_front_hop_dial_failure(
     member: &Arc<dyn Proxy>,
     err: &MeowError,
 ) {
-    if member.chain_health().is_some() || err.is_capability_error() || err.is_local_resource_error()
+    if member.chain_health().is_some()
+        || err.is_capability_error()
+        || err.is_local_resource_error()
+        || err.is_local_self_dial()
     {
         return;
     }

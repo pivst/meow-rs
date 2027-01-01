@@ -1465,7 +1465,7 @@ pub(super) fn reject_unsupported_fields(
     Ok(())
 }
 
-#[cfg(feature = "trojan")]
+#[cfg(any(feature = "trojan", feature = "vless"))]
 #[inline(never)]
 fn parse_optional_alpn(
     config: &HashMap<String, serde_json::Value>,
@@ -1680,7 +1680,7 @@ fn parse_direct(
     use meow_trie::DomainTrie;
     use std::net::{IpAddr, SocketAddr};
 
-    let mut adapter = DirectAdapter::new();
+    let mut adapter = DirectAdapter::named(name);
     if let Some(policy) = direct_policy {
         adapter = adapter.with_direct_policy(policy.clone());
     }
@@ -2612,10 +2612,16 @@ fn parse_vless(
     let uuid_bytes = parse_uuid(uuid_str).map_err(|e| format!("vless: {e}"))?;
 
     if server.len() > 255 {
+        let preview_end = server
+            .char_indices()
+            .map(|(i, ch)| i + ch.len_utf8())
+            .take_while(|&end| end <= 20)
+            .last()
+            .unwrap_or(0);
         return Err(format!(
             "vless: server '{}…' domain is {} bytes; max 255 \
              (would be silently truncated — wrong destination, no diagnostic)",
-            &server[..server.len().min(20)],
+            &server[..preview_end],
             server.len()
         )
         .into());
@@ -2629,17 +2635,24 @@ fn parse_vless(
         .and_then(|v| v.as_str())
         .unwrap_or(server)
         .to_string();
-    let alpn: Vec<String> = config
-        .get("alpn")
-        .and_then(|v| v.as_array())
-        .unwrap_or(&vec![])
-        .iter()
-        .filter_map(|v| v.as_str().map(std::string::ToString::to_string))
-        .collect();
     let network = config
         .get("network")
         .and_then(|v| v.as_str())
         .unwrap_or("tcp");
+    let alpn: Vec<String> = if network == "xhttp" {
+        normalize_xhttp_alpn(parse_optional_alpn(config, "vless")?)?
+    } else {
+        config
+            .get("alpn")
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(std::string::ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
 
     let reality = parse_vless_reality_opts(name, config)?;
     // Under REALITY, explicit "none" stays literal so HelloProfile falls back to Chrome.
@@ -2765,9 +2778,64 @@ fn parse_vless(
                 .into(),
         );
     }
-    let mut chain = TransportChain::empty();
 
-    if tls {
+    let mut chain = TransportChain::empty();
+    let use_h3 = network == "xhttp" && alpn == ["h3"];
+    #[cfg(feature = "xhttp-h3")]
+    let mut h3 = None;
+
+    if use_h3 {
+        if !tls || reality.is_some() {
+            return Err("vless: xhttp HTTP/3 requires TLS without REALITY".into());
+        }
+        #[cfg(not(feature = "xhttp-h3"))]
+        return Err(StaticProxyError::build_gap(
+            "vless: xhttp HTTP/3 requires the `xhttp-h3` Cargo feature",
+        ));
+        #[cfg(feature = "xhttp-h3")]
+        {
+            use meow_proxy::xhttp_h3::{XhttpH3Config, XhttpH3Layer};
+            // mihomo's QUIC dial uses ToStdConfig, without a uTLS profile.
+            if client_fingerprint.is_some() {
+                tracing::warn!(proxy = %name, "vless: xhttp HTTP/3 uses native QUIC TLS, ignoring client-fingerprint");
+            }
+            for key in [
+                "fingerprint",
+                "name-cert-verify",
+                "certificate",
+                "private-key",
+            ] {
+                if config
+                    .get(key)
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+                {
+                    return Err(format!("vless: xhttp HTTP/3 cannot honor {key}").into());
+                }
+            }
+            let xhttp = parse_vless_xhttp_config(config, server, &servername, tls)?;
+            meow_transport::xhttp::validate_config(&xhttp).map_err(|e| format!("vless: {e}"))?;
+            let options = XhttpH3Config {
+                xhttp,
+                host: server.to_owned(),
+                port,
+                server_name: if servername.is_empty() {
+                    server.to_owned()
+                } else {
+                    servername.clone()
+                },
+                skip_cert_verify,
+                additional_roots: Vec::new(),
+                dialer: dialer.is_proxy().then(|| Arc::clone(dialer)),
+            };
+            let layer = if ech.required {
+                XhttpH3Layer::new_with_ech(options, ech.config)
+            } else {
+                XhttpH3Layer::new(options)
+            }
+            .map_err(|e| format!("vless: xhttp HTTP/3: {e}"))?;
+            h3 = Some(Box::new(layer));
+        }
+    } else if tls {
         use meow_transport::tls::{TlsConfig, TlsLayer};
         let sni = if servername.is_empty() {
             server
@@ -2900,8 +2968,11 @@ fn parse_vless(
             };
             chain.push(Box::new(HttpUpgradeLayer::new(hu_cfg)));
         }
+        "xhttp" if use_h3 => {} // QUIC handles its own TLS handshake above.
         "xhttp" => {
             let xhttp_cfg = parse_vless_xhttp_config(config, server, &servername, tls)?;
+            meow_transport::xhttp::validate_config(&xhttp_cfg)
+                .map_err(|e| format!("vless: {e}"))?;
             chain.push(Box::new(meow_transport::xhttp::XhttpLayer::new(xhttp_cfg)));
         }
         _other => {
@@ -2911,6 +2982,12 @@ fn parse_vless(
             );
         }
     }
+
+    #[cfg(feature = "xhttp-h3")]
+    let chain = match h3 {
+        Some(layer) => meow_proxy::vless_adapter::VlessTransport::XhttpH3(layer),
+        None => chain.into(),
+    };
 
     #[cfg_attr(not(feature = "vless-encryption"), allow(unused_mut))]
     let mut adapter = VlessAdapter::new(
@@ -3320,6 +3397,47 @@ pub fn check_mux_shape(
     Ok(())
 }
 
+/// Only the exact list `[h3]` selects QUIC. Reject mixed H3 lists. A mixed
+/// `[h2, http/1.1]` list is narrowed to `["h2"]` with a Class B warning so
+/// common exported configs still reach H2-capable servers.
+#[cfg(feature = "vless")]
+fn normalize_xhttp_alpn(alpn: Vec<String>) -> std::result::Result<Vec<String>, String> {
+    if alpn == ["h3"] {
+        return Ok(alpn);
+    }
+    if alpn.iter().any(|proto| proto.eq_ignore_ascii_case("h3")) {
+        return Err("vless: xhttp HTTP/3 requires exactly alpn: [h3]".into());
+    }
+    let mut has_h2 = false;
+    let mut has_http1 = false;
+    for proto in &alpn {
+        if proto == "h2" {
+            has_h2 = true;
+        } else if proto.eq_ignore_ascii_case("http/1.1") {
+            has_http1 = true;
+        } else {
+            return Err(format!(
+                "vless: xhttp alpn contains unsupported protocol {proto:?}; \
+                 omit alpn or select [\"h2\"] or [\"h3\"]"
+            ));
+        }
+    }
+    if has_http1 && !has_h2 {
+        return Err("vless: xhttp over HTTP/1.1 is not supported".into());
+    }
+    if has_http1 {
+        tracing::warn!(
+            "vless: xhttp over TCP supports HTTP/2 only; narrowing mixed alpn to [\"h2\"] \
+             (Class B divergence per ADR-0002)"
+        );
+        return Ok(vec!["h2".to_string()]);
+    }
+    if has_h2 && alpn.len() > 1 {
+        return Ok(vec!["h2".to_string()]);
+    }
+    Ok(alpn)
+}
+
 #[cfg(feature = "vless")]
 fn parse_vless_xhttp_config(
     config: &HashMap<String, serde_json::Value>,
@@ -3327,20 +3445,50 @@ fn parse_vless_xhttp_config(
     servername: &str,
     tls: bool,
 ) -> std::result::Result<meow_transport::xhttp::XhttpConfig, String> {
-    use meow_transport::xhttp::{XhttpConfig, MAX_EXTRA_HEADERS, MAX_X_PADDING_BYTES};
+    use meow_transport::xhttp::{
+        XhttpConfig, DEFAULT_SC_MAX_EACH_POST_BYTES, DEFAULT_SC_MIN_POSTS_INTERVAL_MS,
+        MAX_EXTRA_HEADERS, MAX_SC_MAX_EACH_POST_BYTES, MAX_SC_MIN_POSTS_INTERVAL_MS,
+        MAX_X_PADDING_BYTES,
+    };
 
-    let xhttp_opts = config.get("xhttp-opts");
-    let path = xhttp_opts
-        .and_then(|o| o.get("path"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("/")
-        .to_string();
+    let xhttp_opts = match config.get("xhttp-opts") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(value) if value.is_object() => Some(value),
+        Some(_) => return Err("vless: xhttp-opts must be a mapping".to_string()),
+    };
+    reject_conflicting_xhttp_aliases(xhttp_opts)?;
+    warn_unknown_xhttp_opts(xhttp_opts);
+    if xhttp_opt(xhttp_opts, &["reuse-settings", "reuseSettings", "xmux"]).is_some() {
+        tracing::warn!(
+            "vless: xhttp-opts.reuse-settings is ignored; connection sharing uses the transport defaults \
+             (Class B divergence per ADR-0002)"
+        );
+    }
+    if xhttp_opt(
+        xhttp_opts,
+        &["max-receive-buffer-per-stream", "maxReceiveBufferPerStream"],
+    )
+    .is_some()
+    {
+        tracing::warn!(
+            "vless: xhttp-opts.max-receive-buffer-per-stream is ignored; using the transport default \
+             receive window (Class B divergence per ADR-0002)"
+        );
+    }
+    let path = match xhttp_opt(xhttp_opts, &["path"]) {
+        None => "/",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "vless: xhttp-opts.path must be a string".to_string())?,
+    }
+    .to_string();
     let fallback_host = if servername.is_empty() {
         server
     } else {
         servername
     };
-    let hosts: Vec<String> = match xhttp_opts.and_then(|o| o.get("host")) {
+    let hosts: Vec<String> = match xhttp_opt(xhttp_opts, &["host"]) {
         None => vec![fallback_host.to_string()],
         Some(value) if value.is_string() => {
             vec![value.as_str().expect("checked string").to_string()]
@@ -3362,124 +3510,225 @@ fn parse_vless_xhttp_config(
     if hosts.is_empty() {
         return Err("vless: xhttp-opts.host must not be empty".into());
     }
-    let mut mode: &str = xhttp_opts
-        .and_then(|o| o.get("mode"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("stream-one");
-    // Empty mode behaves like "auto" (Xray splithttp): REALITY without download-settings -> stream-one.
-    if mode.is_empty() || mode.eq_ignore_ascii_case("auto") {
-        let requested = mode;
-        let reality = config.contains_key("reality-opts");
-        let split = xhttp_opts.is_some_and(|o| {
-            ["download-settings", "downloadSettings"]
-                .into_iter()
-                .any(|k| o.get(k).is_some_and(|v| !v.is_null()))
-        });
-        mode = match (reality, split) {
-            (true, false) => "stream-one",
-            (true, true) => "stream-up",
-            (false, _) => "packet-up",
-        };
-        if mode != "stream-one" {
-            let requested = if requested.is_empty() {
-                "'' (treated as 'auto')".to_string()
-            } else {
-                format!("'{requested}'")
-            };
-            return Err(format!(
-                "vless: xhttp mode {requested} resolves to '{mode}' here (as in Xray); \
-                 only 'stream-one' is implemented"
-            ));
-        }
-    }
-    if !mode.eq_ignore_ascii_case("stream-one") {
-        return Err("vless: unsupported xhttp mode; only 'stream-one' is implemented".to_string());
-    }
-    let extra_headers: Vec<(String, String)> = match xhttp_opts
-        .and_then(|o| o.get("headers"))
-        .and_then(|h| h.as_object())
-    {
-        Some(m) => {
-            if m.len() > MAX_EXTRA_HEADERS {
-                return Err(format!(
-                    "vless: xhttp-opts.headers has {} entries (max {MAX_EXTRA_HEADERS})",
-                    m.len()
-                ));
-            }
-            m.iter()
-                .filter_map(|(k, v)| {
-                    let key = k.clone();
-                    let val = v.as_str()?.to_string();
-                    Some((key, val))
-                })
-                .collect()
-        }
-        None => Vec::new(),
+    let raw_mode = match xhttp_opt(xhttp_opts, &["mode"]) {
+        None => "",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "vless: xhttp-opts.mode must be a string".to_string())?
+            .trim(),
     };
-    let no_grpc_header = xhttp_opts
-        .and_then(|o| o.get("no-grpc-header"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let x_padding_bytes = if let Some(padding_val) =
-        xhttp_opts.and_then(|o| o.get("x-padding-bytes"))
-    {
-        if let Some(s) = padding_val.as_str() {
-            let parts: Vec<&str> = s.split('-').collect();
-            if parts.len() != 2 {
-                return Err("vless: invalid x-padding-bytes range, expected 'min-max'".to_string());
-            }
-            let min = parts[0]
-                .trim()
-                .parse::<usize>()
-                .map_err(|e| format!("vless: invalid min in x-padding-bytes: {e}"))?;
-            let max = parts[1]
-                .trim()
-                .parse::<usize>()
-                .map_err(|e| format!("vless: invalid max in x-padding-bytes: {e}"))?;
-            if min > max {
-                return Err(format!(
-                    "vless: x-padding-bytes min ({min}) exceeds max ({max})"
-                ));
-            }
-            Some((min, max))
-        } else if let Some(seq) = padding_val.as_array() {
-            if seq.len() != 2 {
-                return Err("vless: x-padding-bytes array must have 2 elements".into());
-            }
-            let min = usize::try_from(
-                seq[0]
-                    .as_u64()
-                    .ok_or_else(|| "vless: invalid min in x-padding-bytes".to_string())?,
-            )
-            .map_err(|_| "vless: x-padding-bytes min out of range".to_string())?;
-            let max = usize::try_from(
-                seq[1]
-                    .as_u64()
-                    .ok_or_else(|| "vless: invalid max in x-padding-bytes".to_string())?,
-            )
-            .map_err(|_| "vless: x-padding-bytes max out of range".to_string())?;
-            if min > max {
-                return Err(format!(
-                    "vless: x-padding-bytes min ({min}) exceeds max ({max})"
-                ));
-            }
-            Some((min, max))
+    // `download-settings` is a second, separately-configured downlink
+    // transport (its own host/TLS/stream settings). It is not implemented;
+    // fail closed rather than silently routing the downlink through the main
+    // endpoint (Class A per ADR-0002).
+    if xhttp_opt(xhttp_opts, &["download-settings", "downloadSettings"]).is_some() {
+        return Err("vless: xhttp download-settings is not implemented".to_string());
+    }
+    if xhttp_opt(xhttp_opts, &["extra"]).is_some() {
+        return Err("vless: xhttp extra is not implemented".to_string());
+    }
+    // Session-id shape options change the wire-visible identifier format;
+    // fail closed on any non-default value while accepting Go zero-value
+    // exports (`""` / `0`) emitted in share-link `extra` JSON.
+    reject_nonempty_xhttp_string(
+        xhttp_opts,
+        &["session-id-table", "sessionIDTable"],
+        "session-id-table",
+    )?;
+    reject_nonempty_xhttp_string(
+        xhttp_opts,
+        &["session-table", "sessionTable"],
+        "session-table",
+    )?;
+    reject_nonzero_xhttp_range(
+        xhttp_opts,
+        &["session-id-length", "sessionIDLength"],
+        "session-id-length",
+    )?;
+    reject_nonzero_xhttp_range(
+        xhttp_opts,
+        &["session-length", "sessionLength"],
+        "session-length",
+    )?;
+    // Wire-affecting layout/obfuscation options this client does not
+    // implement: silently ignoring them would send a different wire shape
+    // than the server expects (Class A per ADR-0002).
+    reject_unsupported_xhttp_placement(
+        xhttp_opts,
+        &[
+            "session-placement",
+            "sessionIDPlacement",
+            "sessionPlacement",
+        ],
+        &["path"],
+        "session-placement",
+    )?;
+    reject_unsupported_xhttp_placement(
+        xhttp_opts,
+        &["seq-placement", "seqPlacement"],
+        &["path"],
+        "seq-placement",
+    )?;
+    reject_unsupported_xhttp_placement(
+        xhttp_opts,
+        &["uplink-data-placement", "uplinkDataPlacement"],
+        &["body", "auto"],
+        "uplink-data-placement",
+    )?;
+    reject_unsupported_xhttp_placement(
+        xhttp_opts,
+        &["uplink-http-method", "uplinkHTTPMethod"],
+        &["POST"],
+        "uplink-http-method",
+    )?;
+    reject_unsupported_xhttp_placement(
+        xhttp_opts,
+        &["x-padding-method", "xPaddingMethod"],
+        &["repeat-x"],
+        "x-padding-method",
+    )?;
+    reject_unsupported_xhttp_key(
+        xhttp_opts,
+        &["x-padding-key", "xPaddingKey"],
+        "x_padding",
+        "x-padding-key",
+    )?;
+    reject_unsupported_xhttp_placement(
+        xhttp_opts,
+        &["x-padding-header", "xPaddingHeader"],
+        &["Referer"],
+        "x-padding-header",
+    )?;
+    reject_unsupported_xhttp_placement(
+        xhttp_opts,
+        &["x-padding-placement", "xPaddingPlacement"],
+        &["queryInHeader"],
+        "x-padding-placement",
+    )?;
+    reject_nonempty_xhttp_string(
+        xhttp_opts,
+        &[
+            "session-key",
+            "sessionKey",
+            "session-id-key",
+            "sessionIDKey",
+            "sessionIdKey",
+        ],
+        "session-key",
+    )?;
+    reject_nonempty_xhttp_string(xhttp_opts, &["seq-key", "seqKey"], "seq-key")?;
+    reject_nonempty_xhttp_string(
+        xhttp_opts,
+        &["uplink-data-key", "uplinkDataKey"],
+        "uplink-data-key",
+    )?;
+    reject_nonempty_xhttp_string(xhttp_opts, &["h2-params", "h2Params"], "h2-params")?;
+    reject_nonzero_xhttp_range(
+        xhttp_opts,
+        &["uplink-chunk-size", "uplinkChunkSize"],
+        "uplink-chunk-size",
+    )?;
+    if let Some(value) = xhttp_opt(xhttp_opts, &["x-padding-obfs-mode", "xPaddingObfsMode"]) {
+        let enabled = value
+            .as_bool()
+            .ok_or_else(|| "vless: xhttp-opts.x-padding-obfs-mode must be a boolean".to_string())?;
+        if enabled {
+            return Err("vless: xhttp x-padding-obfs-mode is not implemented".to_string());
+        }
+    }
+    // Absent/empty mode behaves like "auto" (Xray `NormalizedMode`):
+    // REALITY -> stream-one, otherwise packet-up.
+    let mode = if raw_mode.is_empty() || raw_mode.eq_ignore_ascii_case("auto") {
+        if config.contains_key("reality-opts") {
+            "stream-one"
         } else {
-            return Err(
-                "vless: x-padding-bytes must be a 'min-max' string or 2-element integer array"
-                    .to_string(),
-            );
+            "packet-up"
         }
     } else {
-        Some((100, 1000))
-    };
-    if let Some((_, max)) = x_padding_bytes {
-        if max > MAX_X_PADDING_BYTES {
-            return Err(format!(
-                "vless: x-padding-bytes max ({max}) exceeds {MAX_X_PADDING_BYTES}"
-            ));
+        match raw_mode.to_ascii_lowercase().as_str() {
+            "stream-one" => "stream-one",
+            "stream-up" => "stream-up",
+            "packet-up" => "packet-up",
+            _ => {
+                return Err(format!(
+                    "vless: unsupported xhttp mode '{raw_mode}'; expected auto, \
+                     stream-one, stream-up, or packet-up"
+                ));
+            }
         }
-    }
+    };
+    let extra_headers: Vec<(String, String)> = match xhttp_opt(xhttp_opts, &["headers"]) {
+        None => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            if map.len() > MAX_EXTRA_HEADERS {
+                return Err(format!(
+                    "vless: xhttp-opts.headers has {} entries (max {MAX_EXTRA_HEADERS})",
+                    map.len()
+                ));
+            }
+            map.iter()
+                .map(|(key, value)| {
+                    value
+                        .as_str()
+                        .map(|val| (key.clone(), val.to_string()))
+                        .ok_or_else(|| format!("vless: xhttp-opts.headers.{key} must be a string"))
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        }
+        Some(_) => {
+            return Err("vless: xhttp-opts.headers must be a mapping of strings".to_string());
+        }
+    };
+    let no_grpc_header = match xhttp_opt(xhttp_opts, &["no-grpc-header", "noGRPCHeader"]) {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "vless: xhttp-opts.no-grpc-header must be a boolean".to_string())?,
+    };
+    let x_padding_bytes = parse_xhttp_range(
+        xhttp_opt(xhttp_opts, &["x-padding-bytes", "xPaddingBytes"]),
+        "x-padding-bytes",
+        (100, 1000),
+        MAX_X_PADDING_BYTES,
+        true,
+        true,
+    )?;
+    // Xray normalizes any range ending at 0 (0, "0-0", [0,0], {from:0,to:0})
+    // back to the default 100-1000 padding; follow Xray so common exported
+    // configs keep a valid Referer padding on the wire.
+    let x_padding_bytes = Some(if x_padding_bytes.1 == 0 {
+        (100, 1000)
+    } else {
+        x_padding_bytes
+    });
+    let sc_max_each_post_bytes = parse_xhttp_range(
+        xhttp_opt(
+            xhttp_opts,
+            &["sc-max-each-post-bytes", "scMaxEachPostBytes"],
+        ),
+        "sc-max-each-post-bytes",
+        (
+            DEFAULT_SC_MAX_EACH_POST_BYTES,
+            DEFAULT_SC_MAX_EACH_POST_BYTES,
+        ),
+        MAX_SC_MAX_EACH_POST_BYTES,
+        false,
+        false,
+    )?;
+    let sc_min_posts_interval_ms = parse_xhttp_range(
+        xhttp_opt(
+            xhttp_opts,
+            &["sc-min-posts-interval-ms", "scMinPostsIntervalMs"],
+        ),
+        "sc-min-posts-interval-ms",
+        (
+            DEFAULT_SC_MIN_POSTS_INTERVAL_MS,
+            DEFAULT_SC_MIN_POSTS_INTERVAL_MS,
+        ),
+        MAX_SC_MIN_POSTS_INTERVAL_MS,
+        true,
+        false,
+    )?;
 
     Ok(XhttpConfig {
         path,
@@ -3489,7 +3738,369 @@ fn parse_vless_xhttp_config(
         mode: mode.to_string(),
         no_grpc_header,
         x_padding_bytes,
+        sc_max_each_post_bytes,
+        sc_min_posts_interval_ms,
     })
+}
+
+/// Reject a config that supplies both the kebab-case and camelCase spelling
+/// of an XHTTP option with different values: `xhttp_opt` is first-wins and
+/// silently picking one makes the wire behavior ambiguous.
+#[cfg(feature = "vless")]
+fn reject_conflicting_xhttp_aliases(
+    opts: Option<&serde_json::Value>,
+) -> std::result::Result<(), String> {
+    const ALIAS_GROUPS: &[&[&str]] = &[
+        &["download-settings", "downloadSettings"],
+        &["reuse-settings", "reuseSettings", "xmux"],
+        &["session-id-table", "sessionIDTable"],
+        &["session-id-length", "sessionIDLength"],
+        &["session-table", "sessionTable"],
+        &["session-length", "sessionLength"],
+        &[
+            "session-placement",
+            "sessionIDPlacement",
+            "sessionPlacement",
+        ],
+        &["seq-placement", "seqPlacement"],
+        &["uplink-data-placement", "uplinkDataPlacement"],
+        &["uplink-http-method", "uplinkHTTPMethod"],
+        &["x-padding-obfs-mode", "xPaddingObfsMode"],
+        &["x-padding-method", "xPaddingMethod"],
+        &["x-padding-key", "xPaddingKey"],
+        &["x-padding-header", "xPaddingHeader"],
+        &["x-padding-placement", "xPaddingPlacement"],
+        &["no-grpc-header", "noGRPCHeader"],
+        &["x-padding-bytes", "xPaddingBytes"],
+        &["sc-max-each-post-bytes", "scMaxEachPostBytes"],
+        &["sc-min-posts-interval-ms", "scMinPostsIntervalMs"],
+        &[
+            "session-key",
+            "sessionKey",
+            "session-id-key",
+            "sessionIDKey",
+            "sessionIdKey",
+        ],
+        &["seq-key", "seqKey"],
+        &["uplink-data-key", "uplinkDataKey"],
+        &["uplink-chunk-size", "uplinkChunkSize"],
+        &["h2-params", "h2Params"],
+    ];
+    for keys in ALIAS_GROUPS {
+        let present: Vec<(&str, &serde_json::Value)> = keys
+            .iter()
+            .filter_map(|key| {
+                opts.and_then(|opts| opts.get(*key))
+                    .filter(|value| !value.is_null())
+                    .map(|value| (*key, value))
+            })
+            .collect();
+        if present.len() > 1 && present.iter().any(|(_, value)| *value != present[0].1) {
+            let names = present
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+                .join(" and ");
+            return Err(format!(
+                "vless: xhttp-opts.{names} conflict; use one spelling"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Keys recognized by the XHTTP parser (including aliases it rejects or
+/// warn-ignores); anything else gets an unknown-key warning like ws-opts.
+#[cfg(feature = "vless")]
+const KNOWN_XHTTP_OPTS: &[&str] = &[
+    "path",
+    "host",
+    "mode",
+    "headers",
+    "no-grpc-header",
+    "noGRPCHeader",
+    "x-padding-bytes",
+    "xPaddingBytes",
+    "x-padding-obfs-mode",
+    "xPaddingObfsMode",
+    "x-padding-method",
+    "xPaddingMethod",
+    "x-padding-key",
+    "xPaddingKey",
+    "x-padding-header",
+    "xPaddingHeader",
+    "x-padding-placement",
+    "xPaddingPlacement",
+    "sc-max-each-post-bytes",
+    "scMaxEachPostBytes",
+    "sc-min-posts-interval-ms",
+    "scMinPostsIntervalMs",
+    "reuse-settings",
+    "reuseSettings",
+    "xmux",
+    "max-receive-buffer-per-stream",
+    "maxReceiveBufferPerStream",
+    "download-settings",
+    "downloadSettings",
+    "session-id-table",
+    "sessionIDTable",
+    "session-id-length",
+    "sessionIDLength",
+    "session-table",
+    "sessionTable",
+    "session-length",
+    "sessionLength",
+    "session-placement",
+    "sessionIDPlacement",
+    "sessionPlacement",
+    "seq-placement",
+    "seqPlacement",
+    "uplink-data-placement",
+    "uplinkDataPlacement",
+    "uplink-http-method",
+    "uplinkHTTPMethod",
+    "session-key",
+    "sessionKey",
+    "session-id-key",
+    "sessionIDKey",
+    "sessionIdKey",
+    "seq-key",
+    "seqKey",
+    "uplink-data-key",
+    "uplinkDataKey",
+    "uplink-chunk-size",
+    "uplinkChunkSize",
+    "h2-params",
+    "h2Params",
+    "extra",
+];
+
+#[cfg(feature = "vless")]
+fn warn_unknown_xhttp_opts(opts: Option<&serde_json::Value>) {
+    let Some(serde_json::Value::Object(map)) = opts else {
+        return;
+    };
+    for key in map.keys() {
+        if !KNOWN_XHTTP_OPTS.contains(&key.as_str()) {
+            tracing::warn!(
+                key = %format_args!("xhttp-opts.{key}"),
+                "unknown vless xhttp-opts key ignored"
+            );
+        }
+    }
+}
+
+/// First present, non-null value among `keys` (kebab-case YAML and Xray's
+/// camelCase aliases map to the same option).
+#[cfg(feature = "vless")]
+fn xhttp_opt<'a>(
+    opts: Option<&'a serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a serde_json::Value> {
+    keys.iter().find_map(|key| {
+        opts.and_then(|o| o.get(*key))
+            .filter(|value| !value.is_null())
+    })
+}
+
+/// Reject non-default values of an XHTTP placement/method option whose wire
+/// placement this client does not implement. Empty values and the listed
+/// defaults are accepted; absent/null values are ignored.
+#[cfg(feature = "vless")]
+fn reject_unsupported_xhttp_placement(
+    opts: Option<&serde_json::Value>,
+    keys: &[&str],
+    allowed: &[&str],
+    label: &str,
+) -> std::result::Result<(), String> {
+    for key in keys {
+        let Some(value) = opts.and_then(|o| o.get(*key)) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let raw = value
+            .as_str()
+            .ok_or_else(|| format!("vless: xhttp-opts.{key} must be a string"))?;
+        let value = raw.trim();
+        if value.is_empty() || allowed.iter().any(|ok| value.eq_ignore_ascii_case(ok)) {
+            continue;
+        }
+        return Err(format!(
+            "vless: xhttp {label} '{value}' is not implemented (supported: {})",
+            allowed.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Reject non-empty values of an XHTTP key whose wire behavior is not
+/// implemented (the default empty value is a no-op upstream).
+#[cfg(feature = "vless")]
+fn reject_nonempty_xhttp_string(
+    opts: Option<&serde_json::Value>,
+    keys: &[&str],
+    label: &str,
+) -> std::result::Result<(), String> {
+    for key in keys {
+        let Some(value) = opts.and_then(|o| o.get(*key)) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let raw = value
+            .as_str()
+            .ok_or_else(|| format!("vless: xhttp-opts.{key} must be a string"))?;
+        if !raw.is_empty() {
+            return Err(format!("vless: xhttp {label} is not implemented"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vless")]
+fn reject_nonzero_xhttp_range(
+    opts: Option<&serde_json::Value>,
+    keys: &[&str],
+    label: &str,
+) -> std::result::Result<(), String> {
+    for key in keys {
+        let Some(value) = opts.and_then(|o| o.get(*key)) else {
+            continue;
+        };
+        if value.is_null() || value.as_str().is_some_and(|raw| raw.trim().is_empty()) {
+            continue;
+        }
+        let (min, max) = parse_xhttp_range(Some(value), label, (0, 0), usize::MAX, true, true)?;
+        if min != 0 || max != 0 {
+            return Err(format!("vless: xhttp {label} is not implemented"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject non-default values of an XHTTP name/key option (case-sensitive,
+/// unlike header names).
+#[cfg(feature = "vless")]
+fn reject_unsupported_xhttp_key(
+    opts: Option<&serde_json::Value>,
+    keys: &[&str],
+    allowed: &str,
+    label: &str,
+) -> std::result::Result<(), String> {
+    for key in keys {
+        let Some(value) = opts.and_then(|o| o.get(*key)) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let raw = value
+            .as_str()
+            .ok_or_else(|| format!("vless: xhttp-opts.{key} must be a string"))?;
+        if raw.is_empty() || raw == allowed {
+            continue;
+        }
+        return Err(format!(
+            "vless: xhttp {label} '{raw}' is not implemented (supported: {allowed})"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse an XHTTP range option (`sc-max-each-post-bytes`,
+/// `sc-min-posts-interval-ms`) in Xray/mihomo's `"min-max"` / single-integer
+/// form, the 2-element integer array form `x-padding-bytes` also accepts, or
+/// Xray's `{from,to}` object form. `allow_zero_min` distinguishes the pacing
+/// interval (where `0` disables the delay) from the POST size (which panics
+/// upstream when `from <= 0`).
+#[cfg(feature = "vless")]
+fn parse_xhttp_range(
+    value: Option<&serde_json::Value>,
+    key: &str,
+    default: (usize, usize),
+    cap: usize,
+    allow_zero_min: bool,
+    allow_zero_max: bool,
+) -> std::result::Result<(usize, usize), String> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    if value.is_null() {
+        return Ok(default);
+    }
+    let (min, max) = if let Some(raw) = value.as_str() {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(default);
+        }
+        if let Some((min_str, max_str)) = raw.split_once('-') {
+            let min = min_str
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("vless: invalid min in {key}: {e}"))?;
+            let max = max_str
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("vless: invalid max in {key}: {e}"))?;
+            (min, max)
+        } else {
+            let n = raw
+                .parse::<usize>()
+                .map_err(|e| format!("vless: invalid {key} range: {e}"))?;
+            (n, n)
+        }
+    } else if let Some(seq) = value.as_array() {
+        if seq.len() != 2 {
+            return Err(format!("vless: {key} array must have 2 elements"));
+        }
+        let min = usize::try_from(
+            seq[0]
+                .as_u64()
+                .ok_or_else(|| format!("vless: invalid min in {key}"))?,
+        )
+        .map_err(|_| format!("vless: {key} min out of range"))?;
+        let max = usize::try_from(
+            seq[1]
+                .as_u64()
+                .ok_or_else(|| format!("vless: invalid max in {key}"))?,
+        )
+        .map_err(|_| format!("vless: {key} max out of range"))?;
+        (min, max)
+    } else if let Some(obj) = value.as_object() {
+        let min = obj
+            .get("from")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("vless: invalid from in {key}"))?;
+        let max = obj
+            .get("to")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("vless: invalid to in {key}"))?;
+        (min, max)
+    } else if let Some(n) = value.as_u64() {
+        let n = usize::try_from(n).map_err(|_| format!("vless: {key} out of range"))?;
+        (n, n)
+    } else {
+        return Err(format!(
+            "vless: {key} must be an integer, 'min-max' string, 2-element integer array, or {{from,to}} object"
+        ));
+    };
+    if (!allow_zero_min && min == 0) || (!allow_zero_max && max == 0) {
+        return Err(format!(
+            "vless: {key} must be greater than zero (got {min}-{max})"
+        ));
+    }
+    if min > max {
+        return Err(format!("vless: {key} min ({min}) exceeds max ({max})"));
+    }
+    if max > cap {
+        return Err(format!("vless: {key} max ({max}) exceeds {cap}"));
+    }
+    Ok((min, max))
 }
 
 #[cfg(all(feature = "vless", feature = "vless-encryption"))]
@@ -3531,14 +4142,20 @@ fn decode_mldsa65_public_key(s: &str) -> Option<Vec<u8>> {
     })
 }
 
-// Default ALPN per transport (xray REALITY rejects gRPC/h2 without h2; ws CDNs expect http/1.1).
+// WsLayer writes an HTTP/1.1 Upgrade request. If a CDN selects h2 from
+// a mixed list it expects a connection preface and never sees a valid GET.
 #[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn default_transport_alpn(network: &str, alpn: Vec<String>) -> Vec<String> {
+    if network == "ws" {
+        if !alpn.is_empty() && alpn != ["http/1.1"] {
+            tracing::warn!("WebSocket Upgrade requires HTTP/1.1, overriding the configured ALPN");
+        }
+        return vec!["http/1.1".to_string()];
+    }
     if !alpn.is_empty() {
         return alpn;
     }
     match network {
-        "ws" => vec!["http/1.1".to_string()],
         "grpc" | "h2" | "xhttp" => vec!["h2".to_string()],
         _ => alpn,
     }

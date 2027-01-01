@@ -78,6 +78,8 @@ plugin binary the operator pruned.
 | `transport-ws` | `meow-transport` | WebSocket layer |
 | `transport-grpc` | `meow-transport` | gRPC/gun layer |
 | `transport-h2` | `meow-transport` | H2 + HTTP-upgrade layers |
+| `xhttp` | `meow-transport` | XHTTP over HTTP/2 and the shared request builder, split stream and packet upload queue |
+| `xhttp-h3` | `meow-app`, `meow-config`, `meow-proxy` | VLESS XHTTP over HTTP/3 via quiche and BoringSSL. Included in `full`, excluded from `minimal`, opt-in for the libraries. |
 
 ### Inbound features
 
@@ -102,6 +104,11 @@ plugin binary the operator pruned.
 | `api-tls` | `meow-api` | `external-controller-tls` HTTPS endpoint (issue #974): BoringSSL `SslAcceptor` + ephemeral RSA identity + handshake driver, plus axum's `http2` server (enabled only on meow-api's axum edge so `minimal` never links h2 server code). In `full`/`default`, not `minimal` — a configured endpoint there parses as dead config and startup warns it is "not compiled into this build". Unix/pipe endpoints carry no feature |
 
 ### Convenience bundles (workspace root)
+
+For fixed-argument Unix launchers, `meow-app/mihomo-bundle` opts into
+[executable-name detection](../mihomo-api-compatibility.md#unix-launcher-mode).
+Neither `full` nor `minimal` enables it. The explicit `--mihomo-compat`
+flag works on Unix without this feature.
 
 | Bundle | Includes |
 |--------|---------|

@@ -47,15 +47,15 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `log-level` | ✓ | Fully supported. |
 | `external-controller` | ✓ | REST API on same port. |
 | `external-controller-tls` | ✓ | Additional HTTPS controller listener (BoringSSL, ALPN `h2`/`http/1.1`), coexisting with the plain one. A build feature: `api-tls` (in `full`/`default`, not `minimal` — there the key parses and startup warns it is not compiled in). Identity from nested `tls.certificate`/`tls.private-key` (inline PEM or home/`SAFE_PATHS`-contained file pair — never mixed); both unset generates an ephemeral self-signed RSA-2048 cert at bind. Like upstream, every identity failure — one-sided pair, malformed inline PEM, unreadable path — defers to endpoint bind and logs/skips only that listener (`-t` stays shape-only). Bare `:port` binds the dual-stack wildcard. See [api-listener.md](specs/api-listener.md). |
-| `external-controller-unix` | ✓ | HTTP over a Unix socket, relative path resolved under the daemon home, coexisting listeners. **Divergences (deliberate):** refuses non-socket/other-user paths, reclaims only a verified stale same-owner socket (`ECONNREFUSED` probe), binds `0600` not `0666` (chmod failure fails the endpoint), keeps Bearer auth on, and the cleanup guard unlinks only the exact socket it bound — re-verified by type and `(dev, ino)`. |
+| `external-controller-unix` | ✓ | HTTP over a Unix socket, relative path resolved under the daemon home, coexisting listeners. Meow refuses non-socket or other-user paths, reclaims only verified stale same-owner sockets and binds with mode `0600`. Bearer authentication is the default. The cleanup guard checks the type, device and inode before unlinking the socket. |
 | `external-controller-pipe` | ~ | Parsed on every platform; served on Windows only (byte mode, remote clients rejected, owner-only SDDL ACL on every instance). Warn-ignored elsewhere. |
 | `external-controller-cors` | ✓ | Controller CORS policy — the configured `cors.New` wire shape (`allow-origins` globs/echo — `[]` is allow-all — `allow-private-network` default `true`, max-age 300, method allowlist sans `HEAD`, request-header allowlist `{content-type, authorization, origin}`). Upstream gates its permissive `AllowAll` on `secret: ""` only; an absent map under a set/unset secret resolves `["*"]`/`true` defaults, and meow mounts no CORS layer without a secret at all. |
 | `tls:` (top-level) | ~ | Only `certificate`/`private-key` apply (the `external-controller-tls` identity — never start a listener alone, warn without it). `client-auth-type`, `client-auth-certificates`, `ech-key`, `custom-certifactes` (sic) parse and warn-ignore. Top-level `certificate`/`private-key` warn as *misplaced* — mihomo reads them nested only. |
 | `external-controller-routing-mark` | — | Parsed, warn-ignored (controller listener `SO_MARK` not implemented). |
-| `secret` (Bearer auth) | ✓ | Enforced (security fix vs upstream). Applies to every controller transport — plain, TLS, Unix socket and pipe alike (upstream's unix socket is unauthenticated). |
+| `secret` (Bearer auth) | ✓ | Enforced by default on every controller transport. [Unix launcher mode](mihomo-api-compatibility.md#unix-launcher-mode) can also authenticate a subset of requests by socket ownership on an explicit CLI socket. |
 | `authentication` + `skip-auth-prefixes` | ✓ | Inbound proxy auth (M1.F-3). |
 | `listeners:` named listeners | ✓ | Named listener array (M1.F-1). `type: socks` is accepted as an alias of `type: socks5` (canonical name stays `socks5`); the named-listener `udp` SOCKS option is not ported. Per-listener `proxy:`/`rule:` route overrides and `routing-mark` are supported (see below). Server inbounds include Shadowsocks, AnyTLS, WireGuard and VLESS Vision (`type: vless`, standard TLS 1.3 or REALITY, `listener-vless` in `full` not `minimal`; see §VLESS). `type: tun` declares a flat-form TUN device (`listeners:`-tuned defaults: `mtu` 9000, `udp-timeout` 300, `auto-route` off; presence is the enabled state — `enable`/nested `tun:`/`port`/`listen` are hard errors; one effective TUN — a named entry plus `tun.enable: true`, or two named entries, fails to parse). Starts at boot only and a failed spawn is fatal; `PUT`/`PATCH` `tun.enable` is refused while a named device runs. Same `listener-tun` feature; see [tun.md](tun.md#named-listeners-type-tun-entries). |
-| `tun.route-exclude-address` (also named TUN listeners) | ~ | Linux global routing skips the TUN policy table for excluded IPv4/IPv6 destinations. In fake-IP scope, destinations outside the pools already bypass TUN. Nonempty exclusions are rejected for manual routes, global mode on other platforms and overlaps with device subnets or active fake-IP pools. See [TUN route scopes](tun.md#route-scopes). |
+| `tun.route-exclude-address` (also named TUN listeners) | ~ | Linux skips the TUN policy table for excluded destinations. macOS subtracts them from the IPv4 and IPv6 split routes. In fake-IP scope, destinations outside the pools already bypass TUN. Nonempty exclusions are rejected for manual routes, global mode on other platforms and overlaps with device subnets or active fake-IP pools. See [TUN route scopes](tun.md#route-scopes). |
 | `listeners:` construction validation in `-t` | stricter validation | `meow -t` runs the listener crates' shared offline constructors for Shadowsocks cipher/key material and AnyTLS/VLESS PEM/TLS material and exits nonzero on a failure it can prove without binding sockets or using the network. Runtime startup keeps each type's own contract: a Shadowsocks endpoint whose construction fails is logged and skipped while the remaining listeners serve; an AnyTLS or VLESS endpoint whose construction fails aborts startup with an error. |
 | `lan-allowed-ips`, `lan-disallowed-ips` | ✓ | CIDR admission on the mixed/HTTP/SOCKS TCP accept loops only — rejected peers drop silently at `accept` before auth or sniffing. Omitted allow list admits all; explicit `[]` admits none. Top-level keys only; nested under `listeners:` they are a hard parse error. Startup-only like the listeners themselves: `PUT /configs` validates and stores for the next boot. |
 | `proxies:` — Shadowsocks | ✓ | Including AEAD 2022 ciphers. |
@@ -291,7 +291,7 @@ proxies:
     skip-cert-verify: false
     flow: ""                    # "" (plain) | xtls-rprx-vision (network: tcp only)
     encryption: ""              # "" / none, or mlkem768x25519plus.native.0rtt.<key>
-    network: ws                 # tcp | ws | grpc | h2 | httpupgrade
+    network: ws                 # tcp | ws | grpc | h2 | httpupgrade | xhttp
     ws-opts:
       path: /vless
       headers:
@@ -777,7 +777,7 @@ dns:
     - "+.local"
     - "+.lan"
     - "example.corp"                  # plain entry = exact match only
-  fake-ip-filter-mode: blacklist      # default; whitelist also accepted
+  fake-ip-filter-mode: blacklist      # default; whitelist and rule also accepted
   store-fake-ip: true                 # optional: persist mappings across restart
 ```
 
@@ -791,7 +791,10 @@ dns:
   exactly one label, `.` for any-depth subdomains excluding the apex.
   `rule-set:` / `geosite:` entries import domain sets (comma-separated names,
   e.g. `rule-set:ads,private,cn`; `rule-set` providers must be `domain` or
-  `classical`). `fake-ip-filter-mode: rule` is not implemented yet.
+  `classical`). `fake-ip-filter-mode: rule` evaluates ordered domain rules
+  (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
+  `DOMAIN-WILDCARD`, `GEOSITE`, `RULE-SET`, and `MATCH`) top-to-bottom with
+  `fake-ip` / `real-ip` actions, defaulting to `fake-ip` when no rule matches.
 - **AAAA in v4-only configs.** Returns NOERROR-empty so clients fall back
   to IPv4 cleanly. To allocate v6 fake IPs alongside the v4 pool, set
   `fake-ip-range6` (e.g. `fdfe:dcba:9876::/64`) — an IPv6 CIDR in
@@ -1138,7 +1141,7 @@ These have been tested against a real subscription and confirmed working:
 - Rule-based routing with DOMAIN, DOMAIN-SUFFIX, IP-CIDR, GEOIP rules
 - Shadowsocks AEAD proxies with selector group + url-test health check
 - Trojan with TLS + WebSocket transport
-- VLESS with TLS/WebSocket/gRPC/H2/HTTPUpgrade transports
+- VLESS with TLS/WebSocket/gRPC/H2/HTTPUpgrade/XHTTP transports (XHTTP split modes over HTTP/2 or HTTP/3 with `xhttp-h3`, HTTP/1.1-only unsupported, mixed `[h2, http/1.1]` narrowed to h2)
 - VMess AEAD TCP/WebSocket outbound
 - Snell v3/v4/v5/v6 outbound with UDP-over-TCP
 - Hysteria2 TCP/UDP with Docker integration coverage
